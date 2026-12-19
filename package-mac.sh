@@ -1,5 +1,6 @@
 #!/bin/sh
-# Makes dist/Excalibur.app and dist/Excalibur-mac.zip. Run it in this folder.
+# Makes dist/Excalibur.app, dist/Excalibur.dmg (first install) and dist/Excalibur-mac.zip (updates).
+# Run it in this folder.
 set -e
 OUT=${OUT:-dist}
 APP="$OUT/Excalibur.app/Contents"
@@ -32,4 +33,11 @@ SIGN=$(security find-identity -p codesigning | grep -q "\"Excalibur\"" && echo E
 codesign --force --sign "$SIGN" "$OUT/Excalibur.app"
 rm -rf "$OUT/icon.iconset"
 ditto -c -k --keepParent "$OUT/Excalibur.app" "$OUT/Excalibur-mac.zip"
+# The window to install from: drag Excalibur onto Applications.
+rm -rf "$OUT/dmg"
+mkdir "$OUT/dmg"
+ditto "$OUT/Excalibur.app" "$OUT/dmg/Excalibur.app"
+ln -s /Applications "$OUT/dmg/Applications"
+hdiutil create -quiet -ov -format UDZO -volname Excalibur -srcfolder "$OUT/dmg" "$OUT/Excalibur.dmg"
+rm -rf "$OUT/dmg"
 echo "Made $OUT/Excalibur.app (v$VERSION)"

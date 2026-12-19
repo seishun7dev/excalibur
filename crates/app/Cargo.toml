@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.40.0"
+version = "0.40.1"
 edition = "2024"
 
 # The file is named as people see it: Excalibur, Excalibur.exe.

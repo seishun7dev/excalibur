@@ -46,14 +46,13 @@ use crate::signal::Role;
 /// How long a link may take to connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Bitrate: the engine starts at START and goes up to MAX while the network carries it. No
-/// forced minimum: a minimum above what the network carries fills its queues (round trip
-/// 475 ms, 700 packets lost a second, a storm of resends) and the picture stops.
+/// Bitrate: the engine starts at START and goes up to MAX while the network carries it.
 const START_BITRATE: u64 = 20_000_000;
 const MAX_BITRATE: u64 = 40_000_000;
-/// Less cannot carry the picture and the sound. After heavy losses the engine went down to
-/// 0.1 Mbps and the picture stood still.
-const MIN_BITRATE: u64 = 2_000_000;
+/// ponytail: temporary, so the picture stays sharp when the engine cuts too deep. A network
+/// slower than this fills its queues (seen: round trip 475 ms, 700 packets lost a second) and the
+/// picture stops. Go back to 2 Mbps once the cause of the deep cuts is fixed.
+const MIN_BITRATE: u64 = 8_000_000;
 const BITRATES: BitrateSettings = BitrateSettings {
     min_bitrate_bps: Some(MIN_BITRATE),
     start_bitrate_bps: Some(START_BITRATE),

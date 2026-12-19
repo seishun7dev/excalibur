@@ -18,10 +18,8 @@ jobs:
         include:
           - os: macos-26
             run: sh package-mac.sh
-            file: dist/Excalibur-mac.zip
           - os: windows-2025
-            run: cargo build --release -p app
-            file: target/release/Excalibur.exe
+            run: cargo build --release -p app && iscc /Q windows-installer.iss && cp target/release/Excalibur.exe dist/
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -31,10 +29,22 @@ jobs:
         shell: bash
         run: grep "^version = \"${GITHUB_REF_NAME#v}\"" crates/app/Cargo.toml
       - run: ${{ matrix.run }}
+      - name: The installer installs and uninstalls
+        if: runner.os == 'Windows'
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\Excalibur"
+          Start-Process dist\Excalibur-Setup.exe /VERYSILENT -Wait
+          if (!(Test-Path "$app\Excalibur.exe")) { throw "not installed" }
+          (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Excalibur_is1).DisplayVersion
+          Start-Process "$app\unins000.exe" /VERYSILENT -Wait
+          if (Test-Path "$app\Excalibur.exe") { throw "not uninstalled" }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.os }}
-          path: ${{ matrix.file }}
+          path: |
+            dist/*.zip
+            dist/*.dmg
+            dist/*.exe
           if-no-files-found: error
 
   release:
@@ -60,4 +70,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" Excalibur-mac.zip Excalibur.exe --verify-tag --generate-notes
+        run: >
+          gh release create "$GITHUB_REF_NAME" Excalibur.dmg Excalibur-Setup.exe Excalibur-mac.zip Excalibur.exe
+          --verify-tag --generate-notes
+          --notes "To install: **Excalibur.dmg** (Mac) or **Excalibur-Setup.exe** (Windows). The app uses the other two files to update itself."
