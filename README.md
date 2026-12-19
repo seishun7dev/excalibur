@@ -48,6 +48,19 @@ The app itself does not build for Windows on a Mac.
 
 `LATEST` is what makes the green download icon appear in older apps. Set it last, when the release is on GitHub.
 
+## Release
+
+GitHub builds both apps (`.github/workflows/release.yml`).
+
+1. Set the new version in `crates/app/Cargo.toml`, run `cargo check -p app` (it updates `Cargo.lock`), commit and push.
+2. Push a tag with the same version: `git tag v0.40.0`, then `git push origin v0.40.0`.
+3. When the run is green, the release has `Excalibur-mac.zip` and `Excalibur.exe`.
+4. Copy the `LATEST` line from the run's summary page into Render.
+
+The Mac app has no Apple certificate. So macOS may ask for the Screen Recording permission again after an update.
+
+To test a build without a release: Actions > Release > Run workflow. The files are at the bottom of the run's page.
+
 ## Video path
 
 ```

@@ -1,0 +1,63 @@
+# Builds the Mac and Windows apps on GitHub.
+# - Push a tag (v0.40.0): both are built and published as a release.
+# - Actions > Release > Run workflow: a test build, nothing is published.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-26
+            run: sh package-mac.sh
+            file: dist/Excalibur-mac.zip
+          - os: windows-2025
+            run: cargo build --release -p app
+            file: target/release/Excalibur.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      # With another version inside, the app would offer the same update again and again.
+      - name: The tag is the app's version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep "^version = \"${GITHUB_REF_NAME#v}\"" crates/app/Cargo.toml
+      - run: ${{ matrix.run }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: The LATEST line for Render
+        run: |
+          sha() { sha256sum "$1" | cut -d' ' -f1; }
+          {
+            echo "Set \`LATEST\` on Render to:"
+            echo '```'
+            echo "${GITHUB_REF_NAME#v} $(sha Excalibur-mac.zip) $(sha Excalibur.exe)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" Excalibur-mac.zip Excalibur.exe --verify-tag --generate-notes
