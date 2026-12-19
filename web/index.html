@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <!-- Google tag (gtag.js) -->
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-03T55J912N"></script>
+    <script>
+        window.dataLayer = window.dataLayer || [];
+        function gtag() { dataLayer.push(arguments); }
+        gtag('js', new Date());
+        gtag('config', 'G-03T55J912N');
+    </script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <meta name="description" content="High-performance P2P screen sharing and streaming directly in your browser. Supports 4K resolution, low latency, and crystal clear audio. No usage limits.">
+    <meta name="keywords" content="p2p streaming, screen sharing, webrtc, 4k streaming, low latency, browser based, free screen share, live streaming, remote collaboration">
+    <meta name="author" content="Excalibur Streamer">
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+
+    <link rel="canonical" href="https://p2p-streamer-go.onrender.com/">
+
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="https://p2p-streamer-go.onrender.com/">
+    <meta property="og:title" content="P2P Streamer - High Quality Screen Sharing">
+    <meta property="og:description" content="Share your screen in 4K with low latency directly from your browser. No downloads, no limits.">
+    <meta property="og:image" content="https://p2p-streamer-go.onrender.com/live-streaming.png">
+    <meta property="og:site_name" content="Excalibur">
+
+    <meta name="theme-color" content="#16140f">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Excalibur">
+
+    <title>Excalibur</title>
+
+    <link rel="icon" type="image/png" href="/favicon/favicon-96x96.png" sizes="96x96" />
+    <link rel="icon" type="image/svg+xml" href="/favicon/favicon.svg" />
+    <link rel="shortcut icon" href="/favicon/favicon.ico" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/favicon/apple-touch-icon.png" />
+    <link rel="manifest" href="/favicon/site.webmanifest" />
+
+    <link rel="stylesheet" href="style.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif&family=JetBrains+Mono:wght@400;500;600&family=Silkscreen:wght@400;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&icon_names=bar_chart,call,call_end,chat,close,content_copy,headphones,headset_off,lock,mic,mic_off,phone_in_talk,screen_share,send,settings,stop_screen_share,visibility,visibility_off&display=block" rel="stylesheet">
+
+    <script src="app.js" defer></script>
+    <!-- Voice is off for now. To bring it back: load voice.js here and show the parts marked "voice off". -->
+    <script src="chat.js" defer></script>
+    <script src="metrics.js" defer></script>
+    <script src="reactions.js" defer></script>
+    <script src="retro.js" defer></script>
+</head>
+
+<body>
+    <!-- ───────────────── WELCOME ───────────────── -->
+    <div id="welcomeScreen" class="welcome-screen" role="dialog" aria-labelledby="welcomeTitle">
+        <div class="welcome-card">
+            <h1 id="welcomeTitle" class="welcome-title">Excalibur</h1>
+            <p class="welcome-sub">Make a room. Tell your friends the name. Stream.</p>
+
+            <!-- Resume prompt (shown when prior session exists) -->
+            <div id="resumePrompt" class="resume-prompt hidden" aria-live="polite">
+                <div class="resume-content">
+                    <div class="resume-label">Last time</div>
+                    <div id="resumeDetails" class="resume-details">You were in a room earlier.</div>
+                </div>
+                <div class="resume-actions">
+                    <button id="resumeBtn" class="resume-btn">Rejoin</button>
+                    <button id="freshStartBtn" class="resume-dismiss" title="Start fresh">×</button>
+                </div>
+            </div>
+
+            <div class="welcome-input-group">
+                <label class="welcome-label" for="welcomeName">Your name</label>
+                <input type="text" id="welcomeName" class="welcome-input" placeholder="Saber" autocomplete="name">
+            </div>
+
+            <div class="welcome-input-group">
+                <label class="welcome-label" for="welcomeRoom">Room</label>
+                <input type="text" id="welcomeRoom" class="welcome-input mono" placeholder="roundtable" autocomplete="off">
+                <div class="welcome-sublabel">Short, sayable. Friends type the same word.</div>
+            </div>
+
+            <div class="welcome-input-group">
+                <label class="welcome-label" for="welcomePassword">Password <span class="optional-label">(optional)</span></label>
+                <div class="welcome-password-wrap">
+                    <input type="password" id="welcomePassword" class="welcome-input mono" placeholder="leave blank for open" autocomplete="off">
+                    <button type="button" id="welcomePasswordToggle" class="welcome-eye" title="Show/hide">
+                        <span class="material-symbols-rounded">visibility</span>
+                    </button>
+                </div>
+                <div class="welcome-sublabel">Skip if it's open to anyone you tell the room name to.</div>
+            </div>
+
+            <button id="enterBtn" class="welcome-btn">Open the room</button>
+
+            <div class="welcome-foot">
+                Friends type the same room name on their laptop to join.<br>
+                No accounts. P2P — your stream goes browser-to-browser.
+            </div>
+
+            <!-- 8-Bit Easter Egg -->
+            <img src="saber.png" alt="" class="saber-easter-egg" aria-hidden="true">
+        </div>
+        <span class="version-label">v0.16</span>
+    </div>
+
+    <!-- ───────────────── BANNERS ───────────────── -->
+    <div id="unreachableBanner" class="reconnect-banner hidden" role="status" aria-live="polite">
+        <span>Server asleep. The stream is still running.</span>
+        <button id="unreachableRetryBtn" class="update-reload-btn">Reconnect</button>
+    </div>
+
+    <!-- ───────────────── MAIN APP ───────────────── -->
+    <div id="appLayout" class="main-layout hidden">
+
+        <!-- TOP BAR -->
+        <header class="top-bar">
+            <div class="top-left">
+                <div class="brand">Excalibur</div>
+                <div id="currentRoomChip" class="current-room-chip hidden">
+                    <span class="chip-dot"></span>
+                    <span id="currentRoomName" class="current-room-name">—</span>
+                    <span class="material-symbols-rounded current-room-lock hidden">lock</span>
+                    <span class="here-count" id="currentRoomCount"></span>
+                </div>
+            </div>
+            <div class="top-right">
+                <div class="stream-meta" id="streamMeta">1080p · 30fps</div>
+                <button id="streamSettingsBtn" class="overflow-btn" title="Settings" aria-haspopup="true" aria-expanded="false">
+                    <span class="material-symbols-rounded">settings</span>
+                </button>
+            </div>
+
+            <!-- Settings popover anchored to ··· button -->
+            <div id="streamSettingsPopover" class="settings-popover hidden" role="dialog">
+                <div class="popover-section">
+                    <div class="popover-section-title">Stream</div>
+                    <div class="select-wrapper">
+                        <span class="control-label">Res</span>
+                        <select id="resolutionSelect">
+                            <option value="2160">4K (2160p)</option>
+                            <option value="1440">2K (1440p)</option>
+                            <option value="1080" selected>1080p</option>
+                            <option value="720">720p</option>
+                        </select>
+                    </div>
+                    <div class="select-wrapper">
+                        <span class="control-label">FPS</span>
+                        <select id="fpsSelect">
+                            <option value="60">60 FPS</option>
+                            <option value="30" selected>30 FPS</option>
+                        </select>
+                    </div>
+                    <div class="select-wrapper">
+                        <span class="control-label">Mode</span>
+                        <select id="modeSelect">
+                            <option value="detail" selected>Detail</option>
+                            <option value="motion">Motion</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- voice off -->
+                <div class="popover-section hidden">
+                    <div class="popover-section-title">Voice quality</div>
+                    <div class="select-wrapper">
+                        <span class="control-label">Bitrate</span>
+                        <select id="voiceQualitySelect">
+                            <option value="64000">64 kbps</option>
+                            <option value="128000" selected>128 kbps</option>
+                            <option value="256000">256 kbps</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="popover-section">
+                    <div class="popover-section-title">Stats</div>
+                    <div id="metricsPanel" class="metrics-panel">
+                        <div class="metrics-grid">
+                            <div class="metric-item">
+                                <span class="metric-label">FPS</span>
+                                <span id="metricFps" class="metric-value">--</span>
+                            </div>
+                            <div class="metric-item">
+                                <span class="metric-label">Video</span>
+                                <span id="metricVideoBitrate" class="metric-value">--</span>
+                            </div>
+                            <div class="metric-item">
+                                <span class="metric-label">Audio</span>
+                                <span id="metricAudioBitrate" class="metric-value">--</span>
+                            </div>
+                            <div class="metric-item">
+                                <span class="metric-label">Resolution</span>
+                                <span id="metricResolution" class="metric-value">--</span>
+                            </div>
+                            <div class="metric-item">
+                                <span class="metric-label">Ping</span>
+                                <span id="metricPing" class="metric-value">--</span>
+                            </div>
+                            <div class="metric-item">
+                                <span class="metric-label">Loss</span>
+                                <span id="metricPacketLoss" class="metric-value">--</span>
+                            </div>
+                            <div class="metric-item full-width">
+                                <span class="metric-label">Quality</span>
+                                <div class="quality-bar-container">
+                                    <div id="qualityBar" class="quality-bar"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </header>
+
+        <!-- LEFT RAIL -->
+        <aside class="left-rail" role="complementary" aria-label="People in the room">
+            <div class="rail-header">
+                <span class="rail-title">In the room</span>
+                <span id="voiceCountChip" class="voice-count hidden"></span>
+            </div>
+
+            <!-- Friend list rendered by app.js into #userList.
+                 Voice state per-user surfaces here too (voice.js updates rows). -->
+            <div id="userList" class="friend-list">
+                <!-- Users injected here -->
+            </div>
+
+            <!-- Hidden — kept so voice.js still works; its content gets merged into friend rows.
+                 You can hide via CSS (.voice-users { display:none }) once voice.js writes to friend rows instead. -->
+            <div id="voiceUsers" class="voice-users hidden" aria-hidden="true"></div>
+
+            <!-- TELL A FRIEND -->
+            <div class="tell-a-friend" id="tellAFriendCard">
+                <div class="taf-header">
+                    <span class="taf-icon">📣</span> Tell a friend
+                </div>
+                <div class="taf-hint">Say this out loud — they type it on their laptop:</div>
+                <button class="taf-row" id="copyRoomNameBtn" type="button">
+                    <div class="taf-row-content">
+                        <div class="taf-label">Room</div>
+                        <div class="taf-value mono" id="tafRoomName">—</div>
+                    </div>
+                    <span class="material-symbols-rounded taf-action">content_copy</span>
+                </button>
+                <button class="taf-row hidden" id="copyRoomPassBtn" type="button">
+                    <div class="taf-row-content">
+                        <div class="taf-label">Password</div>
+                        <div class="taf-value mono" id="tafRoomPass">••••••••</div>
+                    </div>
+                    <span class="material-symbols-rounded taf-action" id="tafRevealBtn">visibility</span>
+                </button>
+            </div>
+
+            <!-- Snackbar + error alert (kept where app.js puts them) -->
+            <div id="snackbarContainer" class="snackbar-container"></div>
+            <div id="errorAlert" class="error-alert hidden">
+                <div class="error-alert-icon"><span class="material-symbols-rounded">error</span></div>
+                <div class="error-alert-content">
+                    <div id="errorAlertTitle" class="error-alert-title">Connection Issue</div>
+                    <div id="errorAlertMessage" class="error-alert-message">--</div>
+                </div>
+                <button id="errorAlertDismiss" class="error-alert-dismiss" title="Dismiss">×</button>
+            </div>
+
+            <!-- Connection status -->
+            <div class="connection-status">
+                <div id="statusIndicator" class="status-indicator" aria-hidden="true"></div>
+                <span id="statusText" role="status" aria-live="polite" class="status-text">Disconnected</span>
+            </div>
+        </aside>
+
+        <!-- MAIN -->
+        <main class="content-area" role="main" aria-label="Stream viewer">
+
+            <!-- VIDEO -->
+            <div class="video-wrapper">
+                <button type="button" class="overlay-msg">Ready to connect…</button>
+
+                <div id="liveBadge" class="live-badge hidden">
+                    <span class="live-dot"></span> LIVE
+                    <span class="live-duration" id="liveDuration">00:00</span>
+                </div>
+
+                <button id="hidePreviewBtn" class="hide-preview-btn hidden" title="Hide preview">
+                    <span class="material-symbols-rounded">visibility_off</span>
+                </button>
+
+                <div id="videoPlaceholder" class="video-placeholder hidden">
+                    <span>Preview Hidden</span>
+                    <span class="placeholder-sub">Stream is still running</span>
+                </div>
+
+                <video id="localVideo" autoplay playsinline muted class="hidden"></video>
+                <video id="remoteVideo" autoplay playsinline controls class="hidden"></video>
+
+                <!-- Reaction overlay layer (populated by reactions.js) -->
+                <div id="reactionLayer" class="reaction-layer" aria-hidden="true"></div>
+            </div>
+
+            <!-- CHAT PANEL (always visible below stream; collapsible) -->
+            <section id="chatPanel" class="chat-panel" aria-label="Chat">
+                <div class="chat-header">
+                    <span class="material-symbols-rounded chat-header-icon">chat</span>
+                    <span class="chat-header-title">Chat</span>
+                    <span id="chatUnreadBadge" class="chat-unread-badge hidden"></span>
+                    <button id="chatCollapseBtn" class="chat-collapse" title="Collapse">
+                        <span class="material-symbols-rounded">close</span>
+                    </button>
+                </div>
+                <div id="chatMessages" class="chat-messages"></div>
+                <div class="chat-input-bar">
+                    <input type="text" id="chatInput" class="chat-input" placeholder="Say something…" autocomplete="off" maxlength="500">
+                    <button id="chatSendBtn" class="chat-send-btn" title="Send">
+                        <span class="material-symbols-rounded">send</span>
+                    </button>
+                </div>
+            </section>
+
+            <button id="chatReopenBtn" class="chat-reopen-btn hidden" title="Open chat">
+                <span class="material-symbols-rounded">chat</span> Chat
+            </button>
+
+            <!-- ACTION BAR -->
+            <div class="action-bar">
+                <!-- Voice cluster (separate connection, opt-in): voice off -->
+                <button id="voiceToggleBtn" class="voice-pill voice-join-btn hidden" title="Join voice chat">
+                    <span class="material-symbols-rounded voice-pill-icon">mic</span>
+                    <span class="voice-pill-label">Join voice</span>
+                </button>
+                <button id="voiceMuteBtn" class="voice-pill voice-mute-btn hidden" title="Mute">
+                    <span class="material-symbols-rounded voice-pill-icon">mic</span>
+                </button>
+                <button id="voiceDeafenBtn" class="voice-pill voice-deafen-btn hidden" title="Deafen">
+                    <span class="material-symbols-rounded voice-pill-icon">headphones</span>
+                </button>
+
+                <!-- Share cluster (mutually exclusive; app.js swaps which is shown) -->
+                <button id="startHostBtn" class="share-pill">
+                    <span class="material-symbols-rounded">screen_share</span>
+                    <span>Start stream</span>
+                </button>
+                <button id="watchBtn" class="watch-pill hidden">
+                    <span class="material-symbols-rounded">visibility</span>
+                    <span>Watch stream</span>
+                </button>
+                <button id="stopStreamBtn" class="btn-stop hidden">
+                    <span class="material-symbols-rounded">stop_screen_share</span>
+                    <span>Stop stream</span>
+                </button>
+                <button id="stopWatchBtn" class="btn-stop hidden">Stop watching</button>
+
+                <div class="action-divider"></div>
+
+                <!-- Reactions -->
+                <div class="reaction-tray" id="reactionTray" role="toolbar" aria-label="Reactions">
+                    <span class="reaction-label">React</span>
+                    <button class="reaction-btn" data-emoji="❤️" type="button">❤️</button>
+                    <button class="reaction-btn" data-emoji="😂" type="button">😂</button>
+                    <button class="reaction-btn" data-emoji="🔥" type="button">🔥</button>
+                    <button class="reaction-btn" data-emoji="🎉" type="button">🎉</button>
+                    <button class="reaction-btn" data-emoji="😮" type="button">😮</button>
+                    <button class="reaction-btn" data-emoji="👏" type="button">👏</button>
+                </div>
+
+                <div class="action-bar-spacer"></div>
+
+                <button id="leaveRoomBtn" class="leave-room-btn hidden" title="Leave Room">Leave room</button>
+            </div>
+        </main>
+    </div>
+</body>
+
+</html>

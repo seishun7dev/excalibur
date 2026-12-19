@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/protocol", "crates/server", "crates/app", "crates/win-media"]
+
+[profile.dev.package.app]
+opt-level = 3
+
+# Its NV12 -> BGRA loop runs for every pixel of every frame.
+[profile.dev.package.win-media]
+opt-level = 3
+
+# gpui with GPU video drawing on Windows (draw_surfaces was an empty stub in 0.3.0).
+# Changes are marked "streamer:" in the vendored code.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
+# LiveKit's WebRTC glue with one addition: received H.264 frames can go to our own Rust
+# decoder (Windows has no H.264 decoder in the engine). Marked "streamer:" in the C++.
+webrtc-sys = { path = "vendor/webrtc-sys" }

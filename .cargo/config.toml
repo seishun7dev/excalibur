@@ -1,0 +1,5 @@
+# Windows: link the C runtime statically (/MT). Google's WebRTC engine (LiveKit's prebuilt
+# libwebrtc) is built that way, and every other C, C++ and Rust part must match it, or the
+# linker fails with "mismatch detected for 'RuntimeLibrary'".
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

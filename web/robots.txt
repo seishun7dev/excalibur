@@ -1,0 +1,6 @@
+# robots.txt for P2P Streamer
+User-agent: *
+Allow: /
+
+# Sitemap location
+Sitemap: https://p2p-streamer-go.onrender.com/sitemap.xml

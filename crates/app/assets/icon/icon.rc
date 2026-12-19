@@ -1,0 +1,2 @@
+// Icon 1 is the one gpui puts on the window; Windows also shows it for the exe.
+1 ICON "icon.ico"

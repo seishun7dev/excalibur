@@ -1,0 +1,56 @@
+[package]
+name = "app"
+version = "0.40.0"
+edition = "2024"
+
+# The file is named as people see it: Excalibur, Excalibur.exe.
+[[bin]]
+name = "Excalibur"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "=0.3.0", features = ["profiler"] }
+# runtime_shaders: the Mac compiles the shaders at launch, so a build needs no Metal Toolchain.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+protocol = { path = "../protocol" }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+smallvec = "1"
+async-channel = "2.5.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
+futures-util = "0.3.34"
+serde_json = "1.0.154"
+# Checks a downloaded update (update.rs).
+sha2 = "0.11.3"
+# Google's WebRTC engine (Chrome's), through LiveKit's Rust bindings. Prebuilt; downloaded
+# by its build script.
+libwebrtc = "=0.5.0"
+# Text field: moves the cursor by whole characters (as gpui's own input example).
+unicode-segmentation = "1.14.0"
+
+# Mac only: screen capture, HDR mapping, H.264 encoder, CPU and memory stats.
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "=12.0.2", features = ["macos_14_0", "macos_15_0"] } # 14.0: pixel scale, 15.0: HDR capture
+# HDR capture: Core Image maps the screen's HDR range into the stream (hdr.rs).
+objc2 = "0.6"
+objc2-foundation = "=0.3.2"
+objc2-core-image = "=0.3.2"
+objc2-core-graphics = "=0.3.2"
+objc2-core-video = "=0.3.2"
+objc2-core-foundation = "=0.3.2"
+libc = "0.2.191"
+videotoolbox = { version = "=0.23.0", features = ["compression"] }
+apple-cf = "=0.12.0"
+# The Dock icon (gpui already uses this version).
+objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSImage", "NSResponder"] }
+
+# Windows viewer: hardware H.264 decoder (Media Foundation).
+[target.'cfg(windows)'.dependencies]
+win-media = { path = "../win-media" }
+
+# The icon in the exe (build.rs; gpui already uses this crate).
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+
+[dev-dependencies]
+env_logger = "0.11"
