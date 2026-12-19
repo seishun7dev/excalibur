@@ -53,7 +53,7 @@ The app itself does not build for Windows on a Mac.
 GitHub builds both apps (`.github/workflows/release.yml`).
 
 1. Set the new version in `crates/app/Cargo.toml`, run `cargo check -p app` (it updates `Cargo.lock`), commit and push.
-2. Push a tag with the same version: `git tag v0.40.1`, then `git push origin v0.40.1`.
+2. Push a tag with the same version: `git tag v0.40.2`, then `git push origin v0.40.2`.
 3. When the run is green, the release has `Excalibur.dmg` and `Excalibur-Setup.exe` for a first install, and `Excalibur-mac.zip` and `Excalibur.exe` for the app's own updates.
 4. Copy the `LATEST` line from the run's summary page into Render.
 
