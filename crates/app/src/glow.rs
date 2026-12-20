@@ -1,4 +1,4 @@
-// Video glow (viewer): round lights around the video in its edge colors. A few times a second
+// Video glow (viewer): round lights around the video in its edge colors. 20 times a second
 // the video path hands over one picture (never waiting); a thread averages the edge zones and
 // `Glow` draws the lights, as blurred shadows that the GPU makes.
 
@@ -13,9 +13,10 @@ use crate::metrics;
 /// The Settings switch (Video glow).
 pub static ON: AtomicBool = AtomicBool::new(true);
 /// The time between two looks at the video.
-const EVERY: Duration = Duration::from_millis(200);
-/// How far the lights move to the new color each time: soft changes, no flicker.
-const STEP: f32 = 0.35;
+const EVERY: Duration = Duration::from_millis(50);
+/// How far the lights move to the new color each time: a cut in the video shows within 0.25 s,
+/// and noise does not flicker.
+const STEP: f32 = 0.4;
 
 type Color = [f32; 3];
 
@@ -47,7 +48,7 @@ pub struct Taker {
 }
 
 impl Taker {
-    /// True a few times a second while the switch is on.
+    /// True once every `EVERY` while the switch is on.
     pub fn wants(&self) -> bool {
         let mut last = self.last.lock().unwrap();
         let wants = ON.load(Relaxed) && last.is_none_or(|at| at.elapsed() >= EVERY);

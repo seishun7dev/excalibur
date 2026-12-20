@@ -458,7 +458,7 @@ impl Render for StatsView {
             ))
             .child(row("draw mean / p99", format!("{draw_mean:.2} / {draw_p99:.2} ms")))
             .when(GLOW_US.load(Relaxed) > 0, |panel| {
-                panel.child(row("video glow, 5 a second", format!("{:.2} ms", GLOW_US.load(Relaxed) as f64 / 1e3)))
+                panel.child(row("video glow, 20 a second", format!("{:.2} ms", GLOW_US.load(Relaxed) as f64 / 1e3)))
             })
             .child(section("this app"))
             .child(row("cpu", format!("{:.0} % of 1 core", s.cpu_percent)))

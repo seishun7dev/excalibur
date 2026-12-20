@@ -1513,6 +1513,11 @@ impl App {
         self.platform.is_cursor_visible()
     }
 
+    /// streamer: hides the cursor until the mouse moves (a video in full screen).
+    pub fn hide_cursor_until_mouse_moves(&self) {
+        self.platform.hide_cursor_until_mouse_moves();
+    }
+
     /// Returns whether non-essential animations (e.g. loading spinners) should
     /// be rendered in a static state instead of animating.
     pub fn reduce_motion(&self) -> bool {

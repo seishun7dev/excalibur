@@ -597,9 +597,10 @@ impl Root {
         self.capture_to.is_some()
     }
 
-    /// The buttons on the video: always in the window, and after a mouse move in full screen.
+    /// The buttons on the video: always in the window, and after a mouse move in full screen. The
+    /// live clock redraws once a second, so they hide 2 to 3 s after it.
     pub fn show_controls(&self) -> bool {
-        !self.full_screen || self.mouse_moved.elapsed() < Duration::from_secs(3)
+        !self.full_screen || self.mouse_moved.elapsed() < Duration::from_secs(2)
     }
 
     pub fn on_video_mouse_move(&mut self, cx: &mut Context<Self>) {
@@ -856,6 +857,9 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.full_screen = window.is_fullscreen();
+        if !self.show_controls() && !self.settings_open && self.share_picker.is_none() {
+            cx.hide_cursor_until_mouse_moves(); // with the buttons
+        }
         // Keys go to the focused element. When that is a field no longer on screen, they would
         // go nowhere: take them back.
         let field_has_keys = self.fields_on_screen().iter().any(|f| f.read(cx).focus_handle(cx).is_focused(window));
