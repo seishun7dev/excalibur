@@ -231,18 +231,57 @@ pub unsafe extern "C" fn streamer_mic(samples: *const i16, frames: usize, channe
     }
 }
 
+/// The sound for "microphone on" (true: two notes up) or off (down). In a game nobody sees the button.
+struct Sign {
+    on: bool,
+    since: Instant,
+    /// Samples (of one channel) that went out already.
+    played: usize,
+}
+
+static SIGN: Mutex<Option<Sign>> = Mutex::new(None);
+/// Each of its two notes, in seconds.
+const NOTE: f32 = 0.07;
+
+/// Adds the piece of the sign that is due to what our speakers play. Friends do not hear it: like
+/// everything that plays, it is taken out of the microphone.
+fn add_sign(samples: &mut [i16], channels: usize, rate: u32) {
+    let mut sign = SIGN.lock().unwrap();
+    // Alone in voice the speakers do not run: an old sign is not played later.
+    let Some(Sign { on, played, .. }) = sign.as_mut().filter(|s| s.played > 0 || s.since.elapsed() < Duration::from_millis(300)) else {
+        *sign = None;
+        return;
+    };
+    for frame in samples.chunks_mut(channels) {
+        let at = *played as f32 / rate as f32;
+        if at >= 2.0 * NOTE {
+            *sign = None;
+            return;
+        }
+        *played += 1;
+        let note = at % NOTE;
+        let tone = if (at < NOTE) == *on { 587.0 } else { 880.0 };
+        let loud = 2500.0 * (note / NOTE * std::f32::consts::PI).sin(); // swells and fades: no click
+        let add = (loud * (note * tone * std::f32::consts::TAU).sin()) as i16;
+        frame.iter_mut().for_each(|sample| *sample = sample.saturating_add(add));
+    }
+}
+
 /// 10 ms that an engine gives to the speakers: the voice engine, or the one with the stream.
 ///
 /// # Safety
-/// As `streamer_mic`.
+/// As `streamer_mic`; and nobody else uses them during the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn streamer_played(voice: bool, samples: *const i16, frames: usize, channels: usize, rate: u32) {
+pub unsafe extern "C" fn streamer_played(voice: bool, samples: *mut i16, frames: usize, channels: usize, rate: u32) {
     if let Some(speakers) = SPEAKERS.lock().unwrap().as_mut()
         && !samples.is_null()
         && channels > 0
     {
         // SAFETY: see the function's safety note.
-        let samples = unsafe { std::slice::from_raw_parts(samples, frames * channels) };
+        let samples = unsafe { std::slice::from_raw_parts_mut(samples, frames * channels) };
+        if voice {
+            add_sign(samples, channels, rate);
+        }
         let Speakers { friends, film, .. } = speakers;
         if voice {
             friends.add(speakers.convert_friends.piece(samples, channels, rate));
@@ -408,8 +447,8 @@ pub struct Voice {
     /// The microphone should be open. Opening can take a second (Bluetooth), so it happens on
     /// other threads, one at a time (DEVICES). The last one finds the last wish here.
     open: Arc<AtomicBool>,
-    /// Somebody hears us, since. For `no_sound`; None again once that was said.
-    listened_to: Option<Instant>,
+    /// The last change of the microphone, for `no_sound`.
+    on_since: Instant,
     told: bool,
     silence: tokio::task::JoinHandle<()>,
 }
@@ -461,7 +500,7 @@ impl Voice {
             outbox,
             loud,
             open: Arc::default(),
-            listened_to: None,
+            on_since: Instant::now(),
             told: false,
             silence,
         };
@@ -474,7 +513,8 @@ impl Voice {
             (mic.muted, mic.works) = (muted, false);
             mic.filter.waiting.0.clear();
         }
-        (self.listened_to, self.told) = (None, false);
+        (self.on_since, self.told) = (Instant::now(), false);
+        *SIGN.lock().unwrap() = Some(Sign { on: !muted, since: Instant::now(), played: 0 });
         self.open.store(!muted, Relaxed);
         let (open, factory) = (self.open.clone(), self.factory.clone());
         tokio::task::spawn_blocking(move || {
@@ -538,16 +578,12 @@ impl Voice {
         ids
     }
 
-    /// True once: friends listen for 5 s, and the microphone gave no sound at all. The engine
-    /// opens it only while somebody is there.
+    /// True once: the microphone is on for 5 s and gave no sound at all.
     pub fn no_sound(&mut self) -> bool {
         let works = MIC.lock().unwrap().as_ref().is_none_or(|mic| mic.muted || mic.works);
-        if works || self.told || !self.links.values().any(|l| l.connected.load(Relaxed)) {
-            self.listened_to = None;
-            return false;
-        }
-        self.told = self.listened_to.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(5);
-        self.told
+        let tell = !works && !self.told && self.on_since.elapsed() > Duration::from_secs(5);
+        self.told |= tell;
+        tell
     }
 
     /// A row for the stats panel.
@@ -678,6 +714,34 @@ mod tests {
             println!("film {film_loud}: said {said:.0}, sent {sent:.0}");
             assert!(sent > said / 4.0);
         }
+    }
+
+    #[test]
+    fn the_sign_plays_once_and_softly() {
+        let play = |on: bool, since: Instant| {
+            *SIGN.lock().unwrap() = Some(Sign { on, since, played: 0 });
+            let mut all = Vec::new();
+            for _ in 0..20 {
+                let mut piece = vec![0; PIECE * 2];
+                add_sign(&mut piece, 2, RATE);
+                assert!(piece.chunks(2).all(|f| f[0] == f[1]));
+                all.extend(piece.chunks(2).map(|f| f[0]));
+            }
+            assert!(SIGN.lock().unwrap().is_none());
+            all
+        };
+        let (on, off) = (play(true, Instant::now()), play(false, Instant::now()));
+        let crossings = |s: &[i16]| s.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+        let note = (NOTE * RATE as f32) as usize;
+        assert!(crossings(&on[..note]) < crossings(&on[note..2 * note]));
+        assert!(crossings(&off[..note]) > crossings(&off[note..2 * note]));
+        for sound in [&on, &off] {
+            assert!((1000..=2500).contains(sound.iter().max().unwrap()));
+            assert!(sound.windows(2).all(|w| (w[0] - w[1]).abs() < 400), "a click");
+            assert!(sound[2 * note + 1..].iter().all(|&s| s == 0));
+        }
+        let old = Instant::now() - Duration::from_secs(1);
+        assert!(play(true, old).iter().all(|&s| s == 0));
     }
 
     #[test]

@@ -29,13 +29,13 @@
 #endif
 
 // streamer: the app (Rust, voice.rs) defines these two. 16-bit samples, 10 ms; `voice`: played by
-// the voice engine, not the stream's. Called on the sound threads.
+// the voice engine, not the stream's; the app may add its own sound to it. Called on the sound threads.
 extern "C" void streamer_mic(const int16_t* samples,
                              size_t frames,
                              size_t channels,
                              uint32_t rate);
 extern "C" void streamer_played(bool voice,
-                                const int16_t* samples,
+                                int16_t* samples,
                                 size_t frames,
                                 size_t channels,
                                 uint32_t rate);
@@ -74,7 +74,7 @@ int32_t AppTransport::NeedMorePlayData(size_t frames,
       frames, bytes_per_frame, channels, rate, samples, samples_out,
       elapsed_time_ms, ntp_time_ms);
   if (result == 0 && samples_out == frames * channels) {
-    streamer_played(voice_, static_cast<const int16_t*>(samples), frames,
+    streamer_played(voice_, static_cast<int16_t*>(samples), frames,
                     channels, rate);
   }
   return result;
@@ -369,8 +369,8 @@ void AdmProxy::SwitchPlayoutMode() {
 }
 
 void AdmProxy::SwitchRecordingAdm() {
-  if (!recording_) return;
-
+  // streamer: also while nobody listens yet. Only the app opens and closes the microphone
+  // (set_recording_enabled), so that "Mic on" is true and the talking sign works.
   // Stop platform ADM recording (only one that supports recording)
   if (platform_adm_) platform_adm_->StopRecording();
 
@@ -380,7 +380,6 @@ void AdmProxy::SwitchRecordingAdm() {
     adm->InitRecording();
     adm->StartRecording();
   }
-  // streamer: `recording_` stays, so the microphone opens again after Unmute.
 }
 
 // =============================================================================
@@ -639,7 +638,6 @@ bool AdmProxy::Playing() const {
 int32_t AdmProxy::StartRecording() {
   return RunOnWorker([this] {
     RTC_DCHECK_RUN_ON(worker_thread_);
-    recording_ = true;  // streamer: also while muted (see SwitchRecordingAdm)
     auto* adm = RecordingAdm();
     if (!adm) {
       // Recording not available - return success to avoid breaking WebRTC
@@ -650,16 +648,7 @@ int32_t AdmProxy::StartRecording() {
 }
 
 int32_t AdmProxy::StopRecording() {
-  return RunOnWorker([this] {
-    RTC_DCHECK_RUN_ON(worker_thread_);
-    recording_ = false;
-
-    auto* adm = RecordingAdm();
-    if (adm) {
-      return adm->StopRecording();
-    }
-    return 0;
-  });
+  return 0;  // streamer: the last listener left; see SwitchRecordingAdm
 }
 
 bool AdmProxy::Recording() const {

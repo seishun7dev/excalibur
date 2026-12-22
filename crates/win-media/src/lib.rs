@@ -20,6 +20,8 @@ mod gpu_copy;
 #[cfg(windows)]
 mod media_foundation;
 #[cfg(windows)]
+pub mod overlay;
+#[cfg(windows)]
 pub mod picker;
 #[cfg(windows)]
 pub mod process;

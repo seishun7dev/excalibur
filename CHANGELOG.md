@@ -2,6 +2,12 @@
 
 The app shows this file (the list sign beside the gear). Newest first, short lines, for the people in the room.
 
+## 0.46.0
+- The microphone shortcut works in every app, also in a game, while you are in voice
+- "Mic on" turns green while you talk, also when you are alone in voice
+- A soft sound tells you: two notes up for microphone on, two down for off
+- While you share: a small bar at the top of the screen with microphone, how many people watch, and Stop. It hides after 3 seconds; touch the middle of the top edge with the mouse to see it. Viewers do not see it
+
 ## 0.45.0
 - Voice: press "Join voice" to talk with everybody in the room who is in voice
 - Echo and noise are taken out, also the sound of the film you watch or share

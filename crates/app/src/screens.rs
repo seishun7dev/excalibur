@@ -616,7 +616,7 @@ fn video_area(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
             });
             // In the window these two are in the action bar.
             let reactions = root.full_screen.then(|| reaction_buttons(root, cx)).flatten();
-            let microphone = root.voice.filter(|_| root.full_screen).map(|muted| microphone_button(muted, cx));
+            let microphone = root.voice.filter(|_| root.full_screen).map(|muted| own_microphone(root, muted, cx));
             let on_video = |button: AnyElement| div().rounded_md().bg(rgba(0x00000099)).child(button);
             let buttons = [reactions.map(Div::into_any_element), preview.map(Stateful::into_any_element), microphone.map(Stateful::into_any_element), mute.map(Stateful::into_any_element), full_screen.map(Stateful::into_any_element)];
             d.child(
@@ -737,12 +737,17 @@ pub fn chat_panel(root: &Root, cx: &mut Context<Root>) -> Div {
 }
 
 /// In voice: turns our microphone off or on.
-fn microphone_button(muted: bool, cx: &mut Context<Root>) -> Stateful<Div> {
+fn own_microphone(root: &Root, muted: bool, cx: &mut Context<Root>) -> Stateful<Div> {
+    microphone_button(root, muted).on_click(cx.listener(move |this, _, _, _| this.set_voice(Some(!muted))))
+}
+
+/// Red: off. Green: it hears us talk.
+pub fn microphone_button(root: &Root, muted: bool) -> Stateful<Div> {
     small_button("microphone", if muted { "Mic off" } else { "Mic on" })
         .gap_2()
         .when(muted, |b| b.text_color(rgb(theme::DANGER)))
+        .when(!muted && root.talking.contains(&root.me), |b| b.text_color(rgb(theme::VOICE)))
         .child(sketch::microphone(muted))
-        .on_click(cx.listener(move |this, _, _, _| this.set_voice(Some(!muted))))
 }
 
 fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
@@ -793,7 +798,7 @@ fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
         .map(|d| match root.voice {
             None => d.child(small_button("join-voice", "Join voice").on_click(cx.listener(|this, _, _, _| this.set_voice(Some(false))))),
             Some(muted) => d
-                .child(microphone_button(muted, cx))
+                .child(own_microphone(root, muted, cx))
                 .child(small_button("leave-voice", "Leave voice").on_click(cx.listener(|this, _, _, _| this.set_voice(None)))),
         })
         .child(right)

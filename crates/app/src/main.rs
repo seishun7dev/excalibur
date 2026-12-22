@@ -1,7 +1,7 @@
 // Run: cargo run --release -p app
 // Welcome: name, room and an optional password, then "Open the room". In the room, one person
 // streams at a time; the others watch. Leave room goes back to the welcome card.
-// Cmd-Shift-M: microphone off or on, in voice. Cmd-I shows or hides the stats panel. Cmd-K opens the Colors window (Mac). Cmd-Q and Cmd-W quit.
+// Cmd-Shift-M: microphone off or on, in voice; also while another app is in front. Cmd-I shows or hides the stats panel. Cmd-K opens the Colors window (Mac). Cmd-Q and Cmd-W quit.
 //
 // Files: main.rs (Root, window), model.rs (choices), theme.rs (colors, fonts, type scale),
 // widgets.rs (buttons, picker), sketch.rs (pencil lines), textfield.rs (text field), screens.rs (welcome and room), share_picker.rs (what to share),
@@ -23,6 +23,7 @@ mod glow;
 mod tap;
 mod snapshot;
 mod own_encoder;
+mod overlay;
 mod people;
 mod reactions;
 #[cfg(target_os = "macos")]
@@ -55,6 +56,8 @@ use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, ScrollHandle, TitlebarOptions, Window, WindowBounds, WindowOptions,
     actions, div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, size,
 };
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use gpui_platform::application;
 use protocol::{MAX_CHAT, MAX_NAME, User};
 
@@ -68,6 +71,9 @@ use room::{Cmd, LinkState, Room, RoomEvent};
 use textfield::TextField;
 #[cfg(target_os = "macos")]
 use video_view::VideoView;
+
+/// The main window's name. capture/mac.rs knows the window by it.
+pub const TITLE: &str = "Excalibur";
 
 actions!(streamer, [Quit, ToggleStats, ToggleMic, OpenColors, Escape]);
 
@@ -183,6 +189,10 @@ struct Root {
     muted: bool,
     /// We are in voice: is our microphone off?
     voice: Option<bool>,
+    /// While in voice: the microphone shortcut works in every app. None there: another app has the keys.
+    shortcut: Option<GlobalHotKeyManager>,
+    /// The sharer's bar (overlay.rs) follows our stream.
+    bar_runs: bool,
     /// Who talks in voice (their ids, ours too).
     talking: Vec<String>,
     /// Emoji over the video, and when we last sent one.
@@ -281,6 +291,8 @@ impl Root {
             hide_preview: true,
             muted: false,
             voice: None,
+            shortcut: None,
+            bar_runs: false,
             talking: Vec::new(),
             reactions: cx.new(|_| reactions::Reactions::default()),
             reacted_at: None,
@@ -302,6 +314,18 @@ impl Root {
         std::thread::spawn(update::delete_old);
         root.knock(cx);
         root.clock(cx);
+        // The shortcut's presses come from the system's message loop.
+        let (press, presses) = async_channel::bounded(4);
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if event.state == HotKeyState::Pressed {
+                press.try_send(()).ok();
+            }
+        }));
+        root._tasks.push(cx.spawn(async move |this, cx| {
+            while presses.recv().await.is_ok() {
+                this.update(cx, |root, _| root.toggle_mic()).ok();
+            }
+        }));
         root
     }
 
@@ -515,7 +539,7 @@ impl Root {
             }
             RoomEvent::Reaction(emoji) => return self.reactions.update(cx, |r, cx| r.add(emoji, cx)),
             RoomEvent::Link(state) => self.link = state,
-            RoomEvent::Voice(voice) => self.voice = voice,
+            RoomEvent::Voice(voice) => self.on_voice(voice, cx),
             RoomEvent::Talking(ids) => self.talking = ids,
             RoomEvent::StreamStopped(text) => {
                 self.stop_stream(cx);
@@ -593,6 +617,31 @@ impl Root {
         }
     }
 
+    fn toggle_mic(&mut self) {
+        if let Some(muted) = self.voice {
+            self.set_voice(Some(!muted));
+        }
+    }
+
+    /// The room says how voice is now. The shortcut belongs to us only while we are in voice.
+    fn on_voice(&mut self, voice: Option<bool>, cx: &mut Context<Self>) {
+        let was_in = std::mem::replace(&mut self.voice, voice).is_some();
+        if voice.is_none() {
+            self.shortcut = None;
+        } else if !was_in {
+            let keys = Modifiers::SHIFT | if cfg!(windows) { Modifiers::CONTROL } else { Modifiers::META };
+            let register = || {
+                let manager = GlobalHotKeyManager::new()?;
+                manager.register(HotKey::new(Some(keys), Code::KeyM))?;
+                Ok::<_, global_hotkey::Error>(manager)
+            };
+            self.shortcut = register().map_err(|e| eprintln!("shortcut: {e}")).ok();
+            if self.shortcut.is_none() {
+                self.toast("Another app uses the microphone shortcut. It works only while Excalibur is in front.".into(), cx);
+            }
+        }
+    }
+
     pub fn toggle_chat(&mut self, cx: &mut Context<Self>) {
         self.chat_open = !self.chat_open;
         self.unread = false;
@@ -654,7 +703,8 @@ impl Root {
         }
         (self.joined, self.away, self.error, self.users) = (false, None, None, Vec::new());
         (self.asking, self.passing_to, self.invite_open) = (Vec::new(), Vec::new(), false);
-        (self.voice, self.talking) = (None, Vec::new());
+        self.on_voice(None, cx);
+        self.talking = Vec::new();
         self.toasts.clear();
         self.messages.clear();
         (self.unread, self.settings_open, self.changes_open, self.video_only) = (false, false, false, false);
@@ -833,6 +883,9 @@ impl Root {
                     room.send(Cmd::StartStream { frames, codec: self.settings.codec, sound: self.settings.sound });
                     self.live_since = Some(Instant::now());
                     self.awake = Some(awake::Awake::new());
+                    if !std::mem::replace(&mut self.bar_runs, true) {
+                        overlay::run(cx);
+                    }
                 }
                 if std::mem::take(&mut self.start_again) {
                     self.restart_capture(cx);
@@ -1012,11 +1065,7 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &ToggleStats, _window, cx| {
                 this.toggle_stats(cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleMic, _, _| {
-                if let Some(muted) = this.voice {
-                    this.set_voice(Some(!muted));
-                }
-            }))
+            .on_action(cx.listener(|this, _: &ToggleMic, _, _| this.toggle_mic()))
             .on_key_down(|event, window, cx| {
                 if event.keystroke.key == "tab" {
                     if event.keystroke.modifiers.shift { window.focus_prev(cx) } else { window.focus_next(cx) }
@@ -1080,7 +1129,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.), px(680.))),
-                titlebar: Some(TitlebarOptions { title: Some("Excalibur".into()), ..Default::default() }),
+                titlebar: Some(TitlebarOptions { title: Some(TITLE.into()), ..Default::default() }),
                 ..Default::default()
             },
             |window, cx| {
@@ -1101,7 +1150,8 @@ fn main() {
         .detach_and_log_err(cx);
 
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+            // The sharer's bar alone does not keep the app open.
+            if cx.windows().iter().all(|w| w.downcast::<overlay::Bar>().is_some()) {
                 cx.quit();
             }
         })

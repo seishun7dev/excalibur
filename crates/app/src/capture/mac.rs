@@ -83,6 +83,18 @@ pub fn choose(choice: &Choice) -> Result<(), String> {
     Ok(())
 }
 
+/// A whole display. Of this app only the main window: viewers do not see the sharer's bar
+/// (overlay.rs), also when it opens later.
+fn whole(content: &SCShareableContent, display: &SCDisplay) -> Result<SCContentFilter, String> {
+    let ours = std::process::id() as i32;
+    let (apps, windows) = (content.applications(), content.windows());
+    let apps: Vec<_> = apps.iter().filter(|a| a.process_id() == ours).collect();
+    let main = |w: &&SCWindow| w.owning_application().is_some_and(|a| a.process_id() == ours) && w.title().as_deref() == Some(crate::TITLE);
+    let windows: Vec<_> = windows.iter().filter(main).collect();
+    let filter = SCContentFilter::create().with_display(display).with_excluding_applications(&apps, &windows);
+    filter.build().map_err(|e| format!("filter: {e:?}"))
+}
+
 fn filter(content: &SCShareableContent, choice: &Choice) -> Result<SCContentFilter, String> {
     let gone = || format!("{} is gone.", choice.name);
     let displays = content.displays();
@@ -90,7 +102,7 @@ fn filter(content: &SCShareableContent, choice: &Choice) -> Result<SCContentFilt
     let builder = match choice.pick {
         Pick::Display(id) => {
             let display = displays.iter().find(|d| d.display_id() == id).ok_or_else(gone)?;
-            builder.with_display(display).with_excluding_windows(&[])
+            return whole(content, display);
         }
         Pick::Window(id) => {
             let windows = content.windows();
@@ -217,13 +229,7 @@ impl Capture {
             .into_iter()
             .next()
             .ok_or("no display found")?;
-        let whole_display = || {
-            SCContentFilter::create()
-                .with_display(&display)
-                .with_excluding_windows(&[])
-                .build()
-                .map_err(|e| format!("filter: {e:?}"))
-        };
+        let whole_display = || whole(&content, &display);
         let chosen = SOURCE.lock().unwrap();
         let main_display;
         let filter = match chosen.as_ref() {

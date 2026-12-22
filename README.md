@@ -86,6 +86,7 @@ The WebRTC engine is Google's, through LiveKit's `libwebrtc`.
 | `room.rs`, `signal.rs` | The room and its one server connection |
 | `lk.rs` | The WebRTC links: one encoder for all viewers, and passing a stream on |
 | `voice.rs` | Voice: its own engine and links, echo and noise taken out |
+| `overlay.rs` | The sharer's bar on top of other apps: microphone, how many watch, Stop |
 | `capture.rs`, `capture/` | Screen and sound capture for each system |
 | `own_encoder.rs`, `own_encoder/` | Video encoder for each system |
 | `hdr.rs`, `tone.rs`, `colors.rs` | HDR to SDR and the Colors window (Mac host) |

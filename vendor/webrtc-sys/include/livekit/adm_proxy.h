@@ -346,7 +346,6 @@ class AdmProxy : public webrtc::AudioDeviceModule {
 
   // State tracking
   bool playing_ RTC_GUARDED_BY(worker_thread_) = false;
-  bool recording_ RTC_GUARDED_BY(worker_thread_) = false;
 
   // Control flags
   // When false (default), recording operations are no-ops (NativeAudioSource mode)
