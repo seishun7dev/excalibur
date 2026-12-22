@@ -108,15 +108,24 @@ impl Capture {
                 sink.try_send(samples).ok();
             }
         };
+        use win_media::audio::Of;
         let audio = *AUDIO.lock().unwrap();
         let sound = match (audio, target) {
             (Audio::Off, _) => None,
             // Never all the PC's sound instead: the user chose to keep the rest private.
             (Audio::App, screen::Target::Window(window)) => {
-                Some(win_media::audio::Loopback::start(Some(win_media::picker::process(window)), to_sink)?)
+                Some(win_media::audio::Loopback::start(Of::Program(win_media::picker::process(window)), to_sink)?)
             }
             // No sound (no speakers, or Windows refuses) still shares the screen.
-            _ => win_media::audio::Loopback::start(None, to_sink).map_err(|e| eprintln!("{e}")).ok(),
+            // Without this app: it plays the friends' voices, and they would hear themselves.
+            _ => win_media::audio::Loopback::start(Of::AllBut(std::process::id()), to_sink)
+                .or_else(|e| {
+                    eprintln!("{e}");
+                    system_event(SystemEvent::Note("This Windows cannot leave Excalibur out of the shared sound. In voice, friends may hear themselves.".into()));
+                    win_media::audio::Loopback::start(Of::All, to_sink)
+                })
+                .map_err(|e| eprintln!("{e}"))
+                .ok(),
         };
         Ok(Capture { _screen: running, _sound: sound })
     }

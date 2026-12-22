@@ -39,6 +39,7 @@ struct AudioProcessingConfig {
     config.gain_controller2.adaptive_digital.enabled = gain_controller_enabled;
     config.high_pass_filter.enabled = high_pass_filter_enabled;
     config.noise_suppression.enabled = noise_suppression_enabled;
+    config.noise_suppression.level = webrtc::AudioProcessing::Config::NoiseSuppression::kHigh;  // streamer: as Chrome
     return config;
   }
 };

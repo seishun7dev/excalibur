@@ -173,6 +173,19 @@ pub fn lock() -> impl IntoElement {
     sign(13., vec![bow, vec![(0.12, 0.45), (0.88, 0.45), (0.88, 0.94), (0.12, 0.94), (0.12, 0.45), (0.88, 0.45)]])
 }
 
+/// A microphone on its stand; `off`: crossed out.
+pub fn microphone(off: bool) -> impl IntoElement {
+    let mut head: Vec<_> = (0..=8).map(|n| on_circle(0.22, 0.17, 0.5 + n as f32 / 16.)).collect();
+    head.extend((0..=8).map(|n| on_circle(0.45, 0.17, n as f32 / 16.)));
+    head.push(head[0]);
+    let bow = (0..=8).map(|n| on_circle(0.45, 0.33, n as f32 / 16.)).collect();
+    let mut lines = vec![head, bow, vec![(0.5, 0.78), (0.5, 0.96)], vec![(0.3, 0.96), (0.7, 0.96)]];
+    if off {
+        lines.push(vec![(0.08, 0.06), (0.92, 0.94)]);
+    }
+    sign(15., lines)
+}
+
 /// One slightly wavy pencil line over the full width: between sections.
 pub fn rule(color: u32) -> impl IntoElement {
     canvas(

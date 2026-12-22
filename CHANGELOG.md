@@ -2,6 +2,13 @@
 
 The app shows this file (the list sign beside the gear). Newest first, short lines, for the people in the room.
 
+## 0.45.0
+- Voice: press "Join voice" to talk with everybody in the room who is in voice
+- Echo and noise are taken out, also the sound of the film you watch or share
+- Microphone off or on: Cmd-Shift-M, on Windows Ctrl-Shift-M
+- The people list shows who is in voice, who is muted, and who talks (green ring)
+- Bigger lights around the video that run into each other
+
 ## 0.44.0
 - This list
 - Bold titles on Mac

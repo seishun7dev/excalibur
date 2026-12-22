@@ -26,7 +26,16 @@ namespace livekit_ffi {
 
 AudioProcessingModule::AudioProcessingModule(
     const AudioProcessingConfig& config) {
+  // streamer: the friends, the film and its copy from the capture reach the microphone at different
+  // times (voice.rs). The filter sets its time by one of them: with the engine's own 2 ms of room
+  // before it, a sound that comes earlier stayed in (measured: 0 dB less; with these, 43 dB or more).
+  auto echo = webrtc::EchoCanceller3Config::CreateDefaultMultichannelConfig();
+  echo.delay.delay_headroom_samples = 320;  // 20 ms
+  echo.filter.refined.length_blocks = echo.filter.coarse.length_blocks = 20;  // 80 ms
+  echo.filter.refined_initial.length_blocks =
+      echo.filter.coarse_initial.length_blocks = 20;
   apm_ = webrtc::BuiltinAudioProcessingBuilder()
+             .SetEchoCancellerConfig(echo, echo)
              .Build(webrtc::CreateEnvironment());
 
   apm_->ApplyConfig(config.ToWebrtcConfig());

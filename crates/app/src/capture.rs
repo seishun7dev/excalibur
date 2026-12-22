@@ -94,6 +94,9 @@ pub enum SystemEvent {
     /// Windows: another display size, or a new graphics device. The capture must start again.
     #[cfg_attr(not(windows), allow(dead_code))]
     Changed,
+    /// Windows: something the user must know; the capture goes on.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Note(String),
 }
 
 static ON_SYSTEM_EVENT: std::sync::Mutex<Option<async_channel::Sender<SystemEvent>>> = std::sync::Mutex::new(None);
@@ -129,6 +132,11 @@ fn wait_until_seen() -> bool {
     let nobody = |seen: &mut (bool, bool)| *seen == (false, false);
     let second = std::time::Duration::from_secs(1);
     !SEEN_CHANGED.wait_timeout_while(SEEN.lock().unwrap(), second, nobody).unwrap().1.timed_out()
+}
+
+/// Our stream runs.
+pub fn sharing() -> bool {
+    AUDIO_SINK.lock().unwrap().is_some()
 }
 
 pub fn set_audio_sink(sink: Option<async_channel::Sender<Vec<i16>>>) {

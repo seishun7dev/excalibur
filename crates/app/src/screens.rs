@@ -250,10 +250,11 @@ pub fn room(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
         .id("screen-room")
         .size_full()
         .relative()
+        // The video is drawn first: its light goes behind the top bar and the people.
         .flex()
-        .flex_col()
-        .child(top_bar(root, cx))
-        .child(div().id("main-row").flex_1().min_h_0().flex().child(root.left_rail.clone().cached(rail)).child(main));
+        .flex_col_reverse()
+        .child(div().id("main-row").flex_1().min_h_0().flex().flex_row_reverse().child(main).child(root.left_rail.clone().cached(rail)))
+        .child(top_bar(root, cx));
     if root.settings_open {
         page = page.child(settings(root, cx));
     }
@@ -611,12 +612,13 @@ fn video_area(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_full_screen(window, cx)))
             });
             let mute = root.watching.then(|| {
-                small_button("mute", if root.muted { "Unmute" } else { "Mute" }).on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
+                small_button("mute", if root.muted { "Unmute stream" } else { "Mute stream" }).on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
             });
-            // In the window they are in the action bar.
+            // In the window these two are in the action bar.
             let reactions = root.full_screen.then(|| reaction_buttons(root, cx)).flatten();
+            let microphone = root.voice.filter(|_| root.full_screen).map(|muted| microphone_button(muted, cx));
             let on_video = |button: AnyElement| div().rounded_md().bg(rgba(0x00000099)).child(button);
-            let buttons = [reactions.map(Div::into_any_element), preview.map(Stateful::into_any_element), mute.map(Stateful::into_any_element), full_screen.map(Stateful::into_any_element)];
+            let buttons = [reactions.map(Div::into_any_element), preview.map(Stateful::into_any_element), microphone.map(Stateful::into_any_element), mute.map(Stateful::into_any_element), full_screen.map(Stateful::into_any_element)];
             d.child(
                 div()
                     .absolute()
@@ -734,6 +736,15 @@ pub fn chat_panel(root: &Root, cx: &mut Context<Root>) -> Div {
         )
 }
 
+/// In voice: turns our microphone off or on.
+fn microphone_button(muted: bool, cx: &mut Context<Root>) -> Stateful<Div> {
+    small_button("microphone", if muted { "Mic off" } else { "Mic on" })
+        .gap_2()
+        .when(muted, |b| b.text_color(rgb(theme::DANGER)))
+        .child(sketch::microphone(muted))
+        .on_click(cx.listener(move |this, _, _, _| this.set_voice(Some(!muted))))
+}
+
 fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
     let away = root.server_away();
     let main = if root.streaming() {
@@ -752,16 +763,13 @@ fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
             .when(!away, |b| b.on_click(cx.listener(|this, _, _, cx| this.open_share_picker(cx))))
             .into_any_element()
     };
-    div()
+    // A small window: the right half goes on a second line.
+    let right = div()
+        .ml_auto()
         .flex()
         .flex_none()
         .items_center()
         .gap_2()
-        .child(main)
-        .when(root.streaming(), |d| {
-            d.child(small_button("change-source", "Change source").on_click(cx.listener(|this, _, _, cx| this.open_share_picker(cx))))
-        })
-        .child(div().flex_1())
         .children(reaction_buttons(root, cx))
         .when(!root.chat_open, |d| {
             d.child(
@@ -771,7 +779,24 @@ fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_chat(cx))),
             )
         })
-        .child(small_button("leave", "Leave room").on_click(cx.listener(|this, _, _, cx| this.leave_room(cx))))
+        .child(small_button("leave", "Leave room").on_click(cx.listener(|this, _, _, cx| this.leave_room(cx))));
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(main)
+        .when(root.streaming(), |d| {
+            d.child(small_button("change-source", "Change source").on_click(cx.listener(|this, _, _, cx| this.open_share_picker(cx))))
+        })
+        .map(|d| match root.voice {
+            None => d.child(small_button("join-voice", "Join voice").on_click(cx.listener(|this, _, _, _| this.set_voice(Some(false))))),
+            Some(muted) => d
+                .child(microphone_button(muted, cx))
+                .child(small_button("leave-voice", "Leave voice").on_click(cx.listener(|this, _, _, _| this.set_voice(None)))),
+        })
+        .child(right)
 }
 
 /// The gear's modal. Nothing here starts a stream.

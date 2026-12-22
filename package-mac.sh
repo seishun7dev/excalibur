@@ -26,6 +26,7 @@ cat > "$APP/Info.plist" <<P
 <key>CFBundleVersion</key><string>$VERSION</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Excalibur sends your voice to the people in your room while you are in voice.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Excalibur connects directly to people in your room on the same Wi-Fi.</string>
 </dict></plist>
 P

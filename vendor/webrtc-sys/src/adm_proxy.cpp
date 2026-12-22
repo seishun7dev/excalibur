@@ -28,7 +28,70 @@
 #include "sdk/android/native_api/base/init.h"
 #endif
 
+// streamer: the app (Rust, voice.rs) defines these two. 16-bit samples, 10 ms; `voice`: played by
+// the voice engine, not the stream's. Called on the sound threads.
+extern "C" void streamer_mic(const int16_t* samples,
+                             size_t frames,
+                             size_t channels,
+                             uint32_t rate);
+extern "C" void streamer_played(bool voice,
+                                const int16_t* samples,
+                                size_t frames,
+                                size_t channels,
+                                uint32_t rate);
+
 namespace livekit_ffi {
+
+int32_t AppTransport::RecordedDataIsAvailable(const void* samples,
+                                              size_t frames,
+                                              size_t bytes_per_frame,
+                                              size_t channels,
+                                              uint32_t rate,
+                                              uint32_t,
+                                              int32_t,
+                                              uint32_t,
+                                              bool,
+                                              uint32_t& new_mic_level) {
+  new_mic_level = 0;  // 0: leave the system's microphone volume alone
+  if (bytes_per_frame == channels * sizeof(int16_t)) {
+    streamer_mic(static_cast<const int16_t*>(samples), frames, channels, rate);
+  }
+  return 0;
+}
+
+int32_t AppTransport::NeedMorePlayData(size_t frames,
+                                       size_t bytes_per_frame,
+                                       size_t channels,
+                                       uint32_t rate,
+                                       void* samples,
+                                       size_t& samples_out,
+                                       int64_t* elapsed_time_ms,
+                                       int64_t* ntp_time_ms) {
+  samples_out = 0;
+  webrtc::AudioTransport* engine = engine_;
+  if (!engine) return -1;
+  const int32_t result = engine->NeedMorePlayData(
+      frames, bytes_per_frame, channels, rate, samples, samples_out,
+      elapsed_time_ms, ntp_time_ms);
+  if (result == 0 && samples_out == frames * channels) {
+    streamer_played(voice_, static_cast<const int16_t*>(samples), frames,
+                    channels, rate);
+  }
+  return result;
+}
+
+void AppTransport::PullRenderData(int bits_per_sample,
+                                  int rate,
+                                  size_t channels,
+                                  size_t frames,
+                                  void* samples,
+                                  int64_t* elapsed_time_ms,
+                                  int64_t* ntp_time_ms) {
+  if (webrtc::AudioTransport* engine = engine_) {
+    engine->PullRenderData(bits_per_sample, rate, channels, frames, samples,
+                           elapsed_time_ms, ntp_time_ms);
+  }
+}
 
 AdmProxy::AdmProxy(const webrtc::Environment& env, webrtc::Thread* worker_thread)
     : env_(env),
@@ -137,7 +200,8 @@ bool AdmProxy::EnsurePlatformAdmCreated() {
   // WebRTC registered its audio transport before the ADM existed,
   // pass it along so recorded audio actually reaches the pipeline
   if (audio_transport_) {
-    platform_adm_->RegisterAudioCallback(audio_transport_);
+    app_transport_.set_engine(audio_transport_);
+    platform_adm_->RegisterAudioCallback(&app_transport_);  // streamer
   }
 
   // Re-apply any device selection made before the ADM existed
@@ -241,6 +305,7 @@ bool AdmProxy::is_platform_adm_active() const {
 // =============================================================================
 
 void AdmProxy::set_recording_enabled(bool enabled) {
+  app_transport_.set_voice();  // streamer: the stream's engine never has a microphone
   RunOnWorker([this, enabled] {
     RTC_DCHECK_RUN_ON(worker_thread_);
     if (recording_enabled_ == enabled) {
@@ -314,9 +379,8 @@ void AdmProxy::SwitchRecordingAdm() {
   if (adm) {
     adm->InitRecording();
     adm->StartRecording();
-  } else {
-    recording_ = false;
   }
+  // streamer: `recording_` stays, so the microphone opens again after Unmute.
 }
 
 // =============================================================================
@@ -344,7 +408,8 @@ int32_t AdmProxy::RegisterAudioCallback(webrtc::AudioTransport* transport) {
       synthetic_adm_->RegisterAudioCallback(transport);
     }
     if (platform_adm_) {
-      platform_adm_->RegisterAudioCallback(transport);
+      app_transport_.set_engine(transport);
+      platform_adm_->RegisterAudioCallback(transport ? &app_transport_ : nullptr);  // streamer
     }
     return 0;
   });
@@ -422,6 +487,7 @@ int32_t AdmProxy::SetPlayoutDevice(uint16_t index) {
 }
 
 int32_t AdmProxy::SetPlayoutDevice(WindowsDeviceType device) {
+  device = kDefaultDevice;  // streamer: see SetRecordingDevice
   return RunOnWorker([this, device] {
     RTC_DCHECK_RUN_ON(worker_thread_);
     selected_playout_device_ = DeviceSelection(device);
@@ -444,6 +510,9 @@ int32_t AdmProxy::SetRecordingDevice(uint16_t index) {
 }
 
 int32_t AdmProxy::SetRecordingDevice(WindowsDeviceType device) {
+  // streamer: the engine asks for Windows' "communications" device. While one is open, Windows
+  // turns all other sound down (the film, the game).
+  device = kDefaultDevice;
   return RunOnWorker([this, device] {
     RTC_DCHECK_RUN_ON(worker_thread_);
     selected_recording_device_ = DeviceSelection(device);
@@ -570,12 +639,12 @@ bool AdmProxy::Playing() const {
 int32_t AdmProxy::StartRecording() {
   return RunOnWorker([this] {
     RTC_DCHECK_RUN_ON(worker_thread_);
+    recording_ = true;  // streamer: also while muted (see SwitchRecordingAdm)
     auto* adm = RecordingAdm();
     if (!adm) {
       // Recording not available - return success to avoid breaking WebRTC
       return 0;
     }
-    recording_ = true;
     return adm->StartRecording();
   });
 }
@@ -831,21 +900,15 @@ int32_t AdmProxy::PlayoutDelay(uint16_t* delayMS) const {
 }
 
 bool AdmProxy::BuiltInAECIsAvailable() const {
-  return WithPlatformAdm<bool>(false, [](webrtc::AudioDeviceModule& adm) {
-    return adm.BuiltInAECIsAvailable();
-  });
+  return false;  // streamer: the same path on every system (Windows' own records at 16 kHz)
 }
 
 bool AdmProxy::BuiltInAGCIsAvailable() const {
-  return WithPlatformAdm<bool>(false, [](webrtc::AudioDeviceModule& adm) {
-    return adm.BuiltInAGCIsAvailable();
-  });
+  return false;  // streamer: the same path on every system (Windows' own records at 16 kHz)
 }
 
 bool AdmProxy::BuiltInNSIsAvailable() const {
-  return WithPlatformAdm<bool>(false, [](webrtc::AudioDeviceModule& adm) {
-    return adm.BuiltInNSIsAvailable();
-  });
+  return false;  // streamer: the same path on every system (Windows' own records at 16 kHz)
 }
 
 int32_t AdmProxy::EnableBuiltInAEC(bool enable) {

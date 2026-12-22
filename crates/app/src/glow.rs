@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use gpui::{BoxShadow, Context, Rgba, Task, Window, div, point, prelude::*, px, relative};
+use gpui::{Bounds, BoxShadow, Context, Corners, Rgba, Task, Window, canvas, point, prelude::*, px, size};
 
 use crate::metrics;
 
@@ -137,27 +137,34 @@ fn look(picture: &Sample) -> Option<[Color; ZONES.len()]> {
     }))
 }
 
+/// A light's size as parts of the video's width: the round middle, and how soft its edge is.
+/// Two lights are at most a quarter of the width apart, so each runs into the next one.
+const RADIUS: f32 = 0.14;
+const SOFT: f32 = 0.07;
+
 impl Render for Glow {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        const SIZE: f32 = 90.0;
-        let lights = self.colors.iter().flat_map(|colors| colors.iter().zip(ZONES)).map(|(&[r, g, b], (_, [x, y]))| {
-            div()
-                .absolute()
-                .left(relative(x))
-                .top(relative(y))
-                .ml(px(-SIZE / 2.0))
-                .mt(px(-SIZE / 2.0))
-                .size(px(SIZE))
-                .rounded_full()
-                .shadow(vec![BoxShadow {
-                    color: Rgba { r, g, b, a: 0.75 }.into(),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(70.),
-                    spread_radius: px(30.),
-                    inset: false,
-                }])
-        });
-        div().absolute().inset_0().children(lights)
+        let colors = self.colors;
+        canvas(
+            |_, _, _| {},
+            move |video, _, window, _| {
+                let radius = video.size.width * RADIUS;
+                for ([r, g, b], (_, [x, y])) in colors.iter().flatten().zip(ZONES) {
+                    let middle = video.origin + point(video.size.width * x, video.size.height * y);
+                    let light = BoxShadow {
+                        color: Rgba { r: *r, g: *g, b: *b, a: 0.75 }.into(),
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: video.size.width * SOFT,
+                        spread_radius: px(0.),
+                        inset: false,
+                    };
+                    let square = Bounds::centered_at(middle, size(radius * 2., radius * 2.));
+                    window.paint_drop_shadows(square, Corners::all(radius), &[light]);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 }
 

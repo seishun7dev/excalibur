@@ -1,6 +1,6 @@
 # Excalibur
 
-Share your screen at up to 4K 60 fps, straight from one computer to another. There is an app for Mac and Windows. A small server introduces people and passes on chat. Video and sound never go through it.
+Share your screen at up to 4K 60 fps, straight from one computer to another. There is an app for Mac and Windows. People in a room can talk to each other. A small server introduces people and passes on chat. Video and sound never go through it.
 
 ## Folders
 
@@ -85,6 +85,7 @@ The WebRTC engine is Google's, through LiveKit's `libwebrtc`.
 | `share_picker.rs` | Choose a display, window or app to share |
 | `room.rs`, `signal.rs` | The room and its one server connection |
 | `lk.rs` | The WebRTC links: one encoder for all viewers, and passing a stream on |
+| `voice.rs` | Voice: its own engine and links, echo and noise taken out |
 | `capture.rs`, `capture/` | Screen and sound capture for each system |
 | `own_encoder.rs`, `own_encoder/` | Video encoder for each system |
 | `hdr.rs`, `tone.rs`, `colors.rs` | HDR to SDR and the Colors window (Mac host) |

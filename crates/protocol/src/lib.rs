@@ -18,6 +18,9 @@ pub struct State {
     /// (or an older app or server).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// In voice: is the microphone off? None: not in voice (or an older app or server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<bool>,
 }
 
 impl State {
@@ -118,7 +121,7 @@ mod tests {
         assert!(Update::parse("").is_none() && Update::parse("0.39.0 aa").is_none());
     }
 
-    /// Apps and servers without `from` must understand the others, and the other way round.
+    /// Apps and servers without `from` or `voice` must understand the others, and the other way round.
     #[test]
     fn state_works_with_older_versions() {
         let straight = State { watching: true, ..State::default() };
@@ -129,6 +132,10 @@ mod tests {
         assert_eq!(through.clone().checked(), through);
         assert_eq!(State { from: Some("b".repeat(65)), ..straight.clone() }.checked(), straight);
         assert_eq!(State { watching: false, ..through }.checked(), State::default());
+        let muted = State { voice: Some(true), ..straight.clone() };
+        let text = serde_json::to_string(&muted).unwrap();
+        assert_eq!(text, r#"{"streaming":false,"watching":true,"voice":true}"#);
+        assert_eq!(serde_json::from_str::<State>(&text).unwrap().checked(), muted);
     }
 
     #[test]

@@ -107,7 +107,7 @@ pub enum LinkEvent {
 }
 
 /// Things the engine tells a link. Its callbacks run on its own threads, so they only send these.
-enum Event {
+pub enum Event {
     /// One of our network addresses is known: send it to the other person.
     Candidate { mid: String, index: i32, sdp: String },
     State(PeerConnectionState),
@@ -148,7 +148,7 @@ impl Drop for Link {
 }
 
 /// A new peer connection (STUN only) whose engine callbacks go into the returned channel.
-fn new_pc(factory: &PeerConnectionFactory) -> Result<(PeerConnection, mpsc::UnboundedReceiver<Event>), Error> {
+pub fn new_pc(factory: &PeerConnectionFactory, bitrates: Option<BitrateSettings>) -> Result<(PeerConnection, mpsc::UnboundedReceiver<Event>), Error> {
     let mut config = RtcConfiguration::default();
     config.ice_servers = vec![IceServer {
         urls: vec!["stun:stun.l.google.com:19302".to_owned()],
@@ -167,7 +167,9 @@ fn new_pc(factory: &PeerConnectionFactory) -> Result<(PeerConnection, mpsc::Unbo
     pc.on_connection_state_change(Some(Box::new(move |state| {
         tx.send(Event::State(state)).ok();
     })));
-    pc.set_bitrate(BITRATES).ok();
+    if let Some(bitrates) = bitrates {
+        pc.set_bitrate(bitrates).ok();
+    }
     Ok((pc, events))
 }
 
@@ -384,7 +386,7 @@ impl Viewers {
         report: mpsc::UnboundedSender<LinkEvent>,
     ) -> Result<(), Error> {
         self.remove(&peer);
-        let (pc, events) = new_pc(&self.factory)?;
+        let (pc, events) = new_pc(&self.factory, Some(BITRATES))?;
         let source = add_screen_track(&self.factory, &pc, self.codec)?;
         add_sound_track(&self.factory, &pc, &self.sound_track)?;
         // Between the two computers, not through our server: it changes often, and it must work
@@ -540,7 +542,7 @@ impl Watch {
         outbox: Outbox,
         report: mpsc::UnboundedSender<LinkEvent>,
     ) -> Result<Watch, Error> {
-        let (pc, events) = new_pc(factory)?;
+        let (pc, events) = new_pc(factory, Some(BITRATES))?;
         // The engine plays received sound on the default speaker (its own jitter buffer and
         // sync with the video). Released in Drop.
         factory.set_adm_playout_enabled(true);
@@ -774,8 +776,12 @@ fn add_sound_track(factory: &PeerConnectionFactory, pc: &PeerConnection, track: 
             send_encodings: Vec::new(),
         },
     )?;
-    // RED first: each packet also carries the previous piece of sound, so one lost packet
-    // costs nothing (no gap, no made-up sound). Twice the data.
+    prefer_red(factory, &transceiver)
+}
+
+/// RED first: each packet also carries the previous piece of sound, so one lost packet
+/// costs nothing (no gap, no made-up sound). Twice the data.
+pub fn prefer_red(factory: &PeerConnectionFactory, transceiver: &RtpTransceiver) -> Result<(), Error> {
     let mut codecs = factory.get_rtp_sender_capabilities(MediaType::Audio).codecs;
     codecs.retain(|codec| ["audio/red", "audio/opus"].iter().any(|m| codec.mime_type.eq_ignore_ascii_case(m)));
     codecs.sort_by_key(|codec| !codec.mime_type.eq_ignore_ascii_case("audio/red"));
@@ -790,12 +796,16 @@ fn add_sound_track(factory: &PeerConnectionFactory, pc: &PeerConnection, track: 
 /// by it, and the viewer's decoder is stereo only with it.
 /// The rate must be set here: a cap on the sender instead stopped the RED copy.
 fn hifi_opus(sdp: &str, max_bitrate: u32) -> String {
+    opus(sdp, &format!("minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate={max_bitrate}"))
+}
+
+/// The description with these settings for Opus.
+pub fn opus(sdp: &str, params: &str) -> String {
     let opus = sdp.lines().find_map(|line| {
         let (pt, codec) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
         codec.to_ascii_lowercase().starts_with("opus/").then(|| format!("a=fmtp:{pt} "))
     });
     let Some(fmtp) = opus else { return sdp.to_string() };
-    let params = format!("minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate={max_bitrate}");
     sdp.split("\r\n")
         .map(|line| if line.starts_with(&fmtp) { format!("{fmtp}{params}") } else { line.to_string() })
         .collect::<Vec<_>>()
@@ -822,6 +832,7 @@ async fn send_sound(
                 samples_per_channel: per_channel,
             };
             source.capture_frame(&frame).await.ok();
+            crate::voice::shared(chunk);
         }
         pending.drain(..whole);
     }

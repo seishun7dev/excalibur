@@ -18,6 +18,7 @@ use crate::metrics;
 use crate::model::{Codec, Sound};
 use crate::reactions;
 use crate::signal::{self, Role, Socket};
+use crate::voice::Voice;
 
 /// An attempt to enter the room: the open connection and the server's first messages, up to the answer. Dropping it
 /// ends it.
@@ -37,6 +38,8 @@ pub enum Cmd {
     Chat(String),
     /// Turn the watched stream's sound off or on, for us only.
     Mute(bool),
+    /// Join voice, or turn the microphone off or on there: Some(muted). None: leave voice.
+    Voice(Option<bool>),
     /// One of `reactions::EMOJI`, to everyone else.
     React(&'static str),
     /// As if the link we watch on failed.
@@ -78,6 +81,10 @@ pub enum RoomEvent {
     Source(Option<String>),
     /// Who wants to watch through us, and who does.
     Forwarding { asking: Vec<String>, to: Vec<String> },
+    /// Our voice now, as in `Cmd::Voice`.
+    Voice(Option<bool>),
+    /// Who talks now (their ids, ours too).
+    Talking(Vec<String>),
     /// Our stream is over: someone else streams, or the encoder failed.
     StreamStopped(String),
     /// The stream we watched is over. `failed`: something broke, not a normal end.
@@ -189,6 +196,9 @@ struct RoomTask {
     watching: Option<Watching>,
     /// The link for `watching`. None: waiting to ask for a new one.
     watch: Option<Watch>,
+    /// Apart from all of the above: its own engine and links.
+    voice: Option<Voice>,
+    talking: Vec<String>,
     /// What the screen knows of `Forwarding`.
     told: (Vec<String>, Vec<String>),
     next_link: u64,
@@ -224,6 +234,8 @@ impl RoomTask {
             stream: None,
             watching: None,
             watch: None,
+            voice: None,
+            talking: Vec::new(),
             told: Default::default(),
             next_link: 1,
             outbox,
@@ -286,12 +298,15 @@ impl RoomTask {
                     this.give_up_missing();
                     this.stats().await;
                 }
-                _ = forwarding.tick() => this.forwarding(),
+                _ = forwarding.tick() => {
+                    this.forwarding();
+                    this.follow_voice();
+                }
             }
         }
         // Links first (the factory must outlive them), then the Leave, sent before the socket closes.
         this.stream = None;
-        (this.watch, this.watching) = (None, None);
+        (this.watch, this.watching, this.voice) = (None, None, None);
         metrics::set_webrtc(Vec::new());
         if let (Some(server), Some(mut from_server)) = (this.to_server.take(), this.from_server.take()) {
             server.send(ClientMsg::Leave).ok();
@@ -375,7 +390,7 @@ impl RoomTask {
                 // The old ones go first: their drop clears the sound and video outputs.
                 (self.watch, self.watching, self.stream) = (None, None, None);
                 self.stream = Some(Stream::new(&self.factory, frames, codec, sound, self.events.clone()));
-                self.state = State { streaming: true, ..State::default() };
+                self.state = State { streaming: true, voice: self.state.voice, ..State::default() };
                 self.send_state();
             }
             Cmd::StopStream => {
@@ -426,6 +441,7 @@ impl RoomTask {
                     self.outbox.send((user.id.clone(), json!({ "type": "reaction", "emoji": emoji }))).ok();
                 }
             }
+            Cmd::Voice(muted) => self.set_voice(muted),
             #[cfg(test)]
             Cmd::BreakLink => {
                 let link = &self.watch.as_ref().expect("a link").link;
@@ -436,6 +452,45 @@ impl RoomTask {
                 (self.state.watching, self.state.from) = (false, None);
                 self.send_state();
             }
+        }
+    }
+
+    fn set_voice(&mut self, mut muted: Option<bool>) {
+        if muted.is_none() {
+            self.voice = None;
+        } else if self.voice.is_none() {
+            match Voice::new(self.me.clone(), self.outbox.clone()) {
+                Ok(voice) => self.voice = Some(voice),
+                Err(error) => {
+                    muted = None;
+                    self.say(RoomEvent::Toast(format!("Voice could not start: {error}.")));
+                }
+            }
+        }
+        if let (Some(voice), Some(muted)) = (&mut self.voice, muted) {
+            voice.set_muted(muted);
+        }
+        self.state.voice = muted;
+        self.send_state(); // before any call of ours: the others take calls only from people in voice
+        self.say(RoomEvent::Voice(muted));
+        self.follow_voice();
+    }
+
+    /// Five times a second, and when the people list changes.
+    fn follow_voice(&mut self) {
+        let mut talking = Vec::new();
+        if let Some(voice) = &mut self.voice {
+            if self.users_fresh {
+                voice.follow(&self.users);
+            }
+            talking = voice.talking();
+            if voice.no_sound() {
+                self.say(RoomEvent::Toast("Your microphone gives no sound. Is it connected, and may Excalibur use it (system settings, Privacy)?".into()));
+            }
+        }
+        if self.talking != talking {
+            self.talking = talking.clone();
+            self.say(RoomEvent::Talking(talking));
         }
     }
 
@@ -547,16 +602,21 @@ impl RoomTask {
                 (self.users, self.users_fresh) = (users, true);
                 self.say(RoomEvent::Users { users: self.users.clone(), me: self.me.clone() });
                 self.follow_users();
+                self.follow_voice();
             }
             ServerMsg::PeerJoined { name, .. } => self.say(RoomEvent::Toast(format!("{name} joined the room"))),
             ServerMsg::PeerLeft { id, name } => {
                 self.say(RoomEvent::Toast(format!("{name} left the room")));
                 self.viewer_gone(&id);
+                if let Some(voice) = &mut self.voice {
+                    voice.left(&id);
+                }
                 if self.watching.as_ref().is_some_and(|w| w.peer == id) {
                     self.end_watch(format!("The stream ended: {name} left the room."), false);
                 } else if self.watching.as_ref().is_some_and(|w| w.source == id) {
                     self.go_straight();
                 }
+                self.users.retain(|u| u.id != id); // else voice calls them once more
             }
             ServerMsg::Signal { from, data } => self.signal(from, &data),
             ServerMsg::Chat { name, text, .. } => self.say(RoomEvent::Chat { name, text }),
@@ -599,6 +659,12 @@ impl RoomTask {
         if json["type"] == "reaction" {
             if let Some(emoji) = reactions::EMOJI.into_iter().find(|e| json["emoji"] == *e) {
                 self.say(RoomEvent::Reaction(emoji));
+            }
+            return;
+        }
+        if !json["voice"].is_null() {
+            if let Some(voice) = &mut self.voice {
+                voice.signal(from, json, &self.users);
             }
             return;
         }
@@ -737,7 +803,7 @@ impl RoomTask {
         if !metrics::wanted() {
             return metrics::set_webrtc(Vec::new());
         }
-        let mut rows = Vec::new();
+        let mut rows: Vec<_> = self.voice.iter().map(Voice::stats).collect();
         let name = |id: &str| self.users.iter().find(|u| u.id == id).map_or("?".to_string(), |u| u.name.clone());
         let through = self.watching.as_ref().filter(|w| !w.straight()).map(|w| name(&w.source));
         if let Some(viewers) = viewers(&mut self.stream, &mut self.watching) {
@@ -1018,6 +1084,46 @@ mod tests {
             room.signal("a".into(), &format!(r#"{{"type":"stop","link":{}}}"#, link + 1)); // as today: no meaning
             assert_eq!(room.watch.as_ref().unwrap().link.id, link + 1);
         }
+    }
+
+    /// Voice is apart from the stream and the server: neither ends it. Only Leave voice does.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a sound device"]
+    async fn voice_goes_on() {
+        let (events, said) = async_channel::unbounded();
+        let (outbox, mut out) = mpsc::unbounded_channel();
+        let (report, _reports) = mpsc::unbounded_channel();
+        let mut room = RoomTask::new("Ben".into(), "R".into(), String::new(), events, outbox, report);
+        // Higher than any id of ours: we call z.
+        let z = |voice| ServerMsg::Users { users: vec![person("zz", State { streaming: true, voice, ..State::default() })] };
+        let calls = |out: &mut mpsc::UnboundedReceiver<(String, Value)>| {
+            std::iter::from_fn(|| out.try_recv().ok()).filter(|(_, json)| json["type"] == "offer" && json["voice"].is_u64()).count()
+        };
+        let voice = || std::iter::from_fn(|| said.try_recv().ok()).filter_map(|e| if let RoomEvent::Voice(v) = e { Some(v) } else { None }).last();
+        room.server(z(Some(false)));
+        room.command(Cmd::Voice(Some(true))); // muted: the test opens no microphone
+        assert_eq!((voice(), room.state.voice), (Some(Some(true)), Some(true)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(calls(&mut out), 1);
+
+        let (_frames, frames) = async_channel::bounded(1);
+        room.command(Cmd::StartStream { frames, codec: Codec::H264, sound: Sound::Best });
+        assert_eq!((room.state.streaming, room.state.voice), (true, Some(true)));
+        room.command(Cmd::StopStream);
+        assert_eq!((room.state.streaming, room.state.voice), (false, Some(true)));
+        let (video, _pictures) = async_channel::bounded(1);
+        room.command(Cmd::Watch { video: Video::Receive(video), through: None });
+        room.command(Cmd::StopWatch);
+        room.lost();
+        room.follow_voice();
+        assert!(room.voice.is_some() && room.state.voice == Some(true));
+        room.server(z(Some(false)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(calls(&mut out), 0, "the first link stays");
+
+        room.command(Cmd::Voice(None));
+        assert!(room.voice.is_none() && voice() == Some(None) && room.state.voice.is_none());
     }
 
     /// Another app's data: only our own emoji go on screen.

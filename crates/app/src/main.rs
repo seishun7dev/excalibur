@@ -1,11 +1,12 @@
 // Run: cargo run --release -p app
 // Welcome: name, room and an optional password, then "Open the room". In the room, one person
 // streams at a time; the others watch. Leave room goes back to the welcome card.
-// Cmd-I shows or hides the stats panel. Cmd-K opens the Colors window (Mac). Cmd-Q and Cmd-W quit.
+// Cmd-Shift-M: microphone off or on, in voice. Cmd-I shows or hides the stats panel. Cmd-K opens the Colors window (Mac). Cmd-Q and Cmd-W quit.
 //
 // Files: main.rs (Root, window), model.rs (choices), theme.rs (colors, fonts, type scale),
 // widgets.rs (buttons, picker), sketch.rs (pencil lines), textfield.rs (text field), screens.rs (welcome and room), share_picker.rs (what to share),
 // store.rs (saved settings), chat.rs (messages and history file), room.rs (the room: server, people, links), lk.rs (engine links),
+// voice.rs (voice: its own engine and links),
 // capture.rs + own_encoder.rs (streamer; hdr.rs on the Mac), video_view.rs (Mac view),
 // reactions.rs (emoji over the video), tap.rs + gpu_decode.rs + frame_view.rs (Windows view), metrics.rs (stats).
 
@@ -44,6 +45,7 @@ mod update;
 mod tone;
 #[cfg(target_os = "macos")]
 mod video_view;
+mod voice;
 mod widgets;
 
 use std::sync::atomic::Ordering::Relaxed;
@@ -67,7 +69,7 @@ use textfield::TextField;
 #[cfg(target_os = "macos")]
 use video_view::VideoView;
 
-actions!(streamer, [Quit, ToggleStats, OpenColors, Escape]);
+actions!(streamer, [Quit, ToggleStats, ToggleMic, OpenColors, Escape]);
 
 /// What the server knock at launch found (corner text on the welcome card).
 #[derive(Clone, Copy, PartialEq)]
@@ -179,6 +181,10 @@ struct Root {
     hide_preview: bool,
     /// The watched stream's sound is off, until the app closes (lk.rs keeps the same).
     muted: bool,
+    /// We are in voice: is our microphone off?
+    voice: Option<bool>,
+    /// Who talks in voice (their ids, ours too).
+    talking: Vec<String>,
     /// Emoji over the video, and when we last sent one.
     reactions: Entity<reactions::Reactions>,
     reacted_at: Option<Instant>,
@@ -274,6 +280,8 @@ impl Root {
             video: None,
             hide_preview: true,
             muted: false,
+            voice: None,
+            talking: Vec::new(),
             reactions: cx.new(|_| reactions::Reactions::default()),
             reacted_at: None,
             settings: Settings {
@@ -507,6 +515,8 @@ impl Root {
             }
             RoomEvent::Reaction(emoji) => return self.reactions.update(cx, |r, cx| r.add(emoji, cx)),
             RoomEvent::Link(state) => self.link = state,
+            RoomEvent::Voice(voice) => self.voice = voice,
+            RoomEvent::Talking(ids) => self.talking = ids,
             RoomEvent::StreamStopped(text) => {
                 self.stop_stream(cx);
                 self.error = Some(("Stream stopped", text));
@@ -576,6 +586,13 @@ impl Root {
         cx.notify();
     }
 
+    /// Join voice, turn the microphone off or on there (Some(muted)), or leave voice (None).
+    pub fn set_voice(&mut self, muted: Option<bool>) {
+        if let Some(room) = &self.room {
+            room.send(Cmd::Voice(muted)); // RoomEvent::Voice says what came of it
+        }
+    }
+
     pub fn toggle_chat(&mut self, cx: &mut Context<Self>) {
         self.chat_open = !self.chat_open;
         self.unread = false;
@@ -637,6 +654,7 @@ impl Root {
         }
         (self.joined, self.away, self.error, self.users) = (false, None, None, Vec::new());
         (self.asking, self.passing_to, self.invite_open) = (Vec::new(), Vec::new(), false);
+        (self.voice, self.talking) = (None, Vec::new());
         self.toasts.clear();
         self.messages.clear();
         (self.unread, self.settings_open, self.changes_open, self.video_only) = (false, false, false, false);
@@ -831,6 +849,7 @@ impl Root {
         }
         match event {
             capture::SystemEvent::Changed => self.restart_capture(cx),
+            capture::SystemEvent::Note(text) => self.toast(text, cx),
             capture::SystemEvent::Stopped(reason) => {
                 self.stop_stream(cx);
                 self.error = Some(("Stream stopped", reason));
@@ -867,7 +886,7 @@ impl Root {
         let (preview_tx, preview_rx) = async_channel::bounded(1);
         (self.capture_to, self.to_room) = (Some(raw_tx), Some(send_rx));
         capture::seen_in_preview(!self.hide_preview);
-        let (event_tx, system_events) = async_channel::bounded(1);
+        let (event_tx, system_events) = async_channel::bounded(4);
         capture::set_on_system_event(event_tx);
         self._system_events = Some(cx.spawn(async move |this, cx| {
             while let Ok(event) = system_events.recv().await {
@@ -993,6 +1012,11 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &ToggleStats, _window, cx| {
                 this.toggle_stats(cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleMic, _, _| {
+                if let Some(muted) = this.voice {
+                    this.set_voice(Some(!muted));
+                }
+            }))
             .on_key_down(|event, window, cx| {
                 if event.keystroke.key == "tab" {
                     if event.keystroke.modifiers.shift { window.focus_prev(cx) } else { window.focus_next(cx) }
@@ -1040,11 +1064,12 @@ fn main() {
         #[cfg(target_os = "macos")]
         cx.on_action(|_: &OpenColors, cx| colors::open(cx));
         // Cmd on the Mac, Ctrl on Windows. This gpui has no "secondary-" keys (it panics).
-        let [q, w, i] = if cfg!(windows) { ["ctrl-q", "ctrl-w", "ctrl-i"] } else { ["cmd-q", "cmd-w", "cmd-i"] };
+        let [q, w, i, m] = if cfg!(windows) { ["ctrl-q", "ctrl-w", "ctrl-i", "ctrl-shift-m"] } else { ["cmd-q", "cmd-w", "cmd-i", "cmd-shift-m"] };
         cx.bind_keys([
             KeyBinding::new(q, Quit, None),
             KeyBinding::new(w, Quit, None),
             KeyBinding::new(i, ToggleStats, None),
+            KeyBinding::new(m, ToggleMic, None),
             KeyBinding::new("escape", Escape, None),
         ]);
         #[cfg(target_os = "macos")]

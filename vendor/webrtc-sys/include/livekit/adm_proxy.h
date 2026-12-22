@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -30,6 +31,47 @@
 #include "rtc_base/thread_annotations.h"
 
 namespace livekit_ffi {
+
+/// streamer: stands between the real microphone and speakers and the engine. The app gets what the
+/// microphone hears (the engine does not: it would put it into every sound we send), and a copy of
+/// what the speakers get.
+class AppTransport : public webrtc::AudioTransport {
+ public:
+  // Set only while no sound runs (AudioDeviceBuffer refuses a change otherwise).
+  void set_engine(webrtc::AudioTransport* engine) { engine_ = engine; }
+  // This is the voice engine, not the stream's.
+  void set_voice() { voice_ = true; }
+
+  int32_t RecordedDataIsAvailable(const void* samples,
+                                  size_t frames,
+                                  size_t bytes_per_frame,
+                                  size_t channels,
+                                  uint32_t rate,
+                                  uint32_t total_delay_ms,
+                                  int32_t clock_drift,
+                                  uint32_t mic_level,
+                                  bool key_pressed,
+                                  uint32_t& new_mic_level) override;
+  int32_t NeedMorePlayData(size_t frames,
+                           size_t bytes_per_frame,
+                           size_t channels,
+                           uint32_t rate,
+                           void* samples,
+                           size_t& samples_out,
+                           int64_t* elapsed_time_ms,
+                           int64_t* ntp_time_ms) override;
+  void PullRenderData(int bits_per_sample,
+                      int rate,
+                      size_t channels,
+                      size_t frames,
+                      void* samples,
+                      int64_t* elapsed_time_ms,
+                      int64_t* ntp_time_ms) override;
+
+ private:
+  std::atomic<webrtc::AudioTransport*> engine_{nullptr};
+  std::atomic<bool> voice_{false};
+};
 
 /// ADM Proxy that manages synthetic and platform audio modes.
 ///
@@ -294,6 +336,9 @@ class AdmProxy : public webrtc::AudioDeviceModule {
 
   // Reference count for Platform ADM users (PlatformAudio instances)
   int platform_adm_ref_count_ RTC_GUARDED_BY(worker_thread_) = 0;
+
+  // streamer: what the platform ADM talks to.
+  AppTransport app_transport_;
 
   // Audio transport callback (registered by WebRTC)
   webrtc::AudioTransport* audio_transport_ RTC_GUARDED_BY(worker_thread_) =

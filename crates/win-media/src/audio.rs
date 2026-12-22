@@ -23,6 +23,16 @@ use windows::core::{Interface, Owned, Ref, implement};
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
 
+/// Whose sound.
+#[derive(Clone, Copy)]
+pub enum Of {
+    All,
+    /// This process and the ones it started.
+    Program(u32),
+    /// All but this process and the ones it started.
+    AllBut(u32),
+}
+
 /// A running sound capture. Dropping it stops it.
 pub struct Loopback {
     stop: Arc<AtomicBool>,
@@ -30,16 +40,16 @@ pub struct Loopback {
 }
 
 impl Loopback {
-    /// Starts it: the sound of `process` and the processes it started, or all sound (None).
+    /// Starts it.
     /// `out` gets the samples (left and right in turn), about every 10 ms.
-    pub fn start(process: Option<u32>, out: impl Fn(Vec<i16>) + Send + 'static) -> Result<Loopback, String> {
+    pub fn start(of: Of, out: impl Fn(Vec<i16>) + Send + 'static) -> Result<Loopback, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = channel();
         let stopping = stop.clone();
         let thread = std::thread::spawn(move || {
             crate::gpu::start_com();
             // SAFETY: COM objects made and used on this thread only.
-            let capture = unsafe { open(process, &stopping) };
+            let capture = unsafe { open(of, &stopping) };
             let mut source = match capture {
                 Ok(source) => {
                     ready_tx.send(Ok(())).ok();
@@ -56,16 +66,16 @@ impl Loopback {
             while !stopping.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(10));
                 // Once a second: other default speakers (headphones in or out), or the old ones
-                // are gone? Open the ones in use now. One program's sound follows the speakers itself.
+                // are gone? Open the ones in use now. Windows does it itself for `Program` and `AllBut`.
                 if checked.elapsed() >= Duration::from_secs(1) {
                     checked = Instant::now();
                     // SAFETY: COM objects made and used on this thread only.
-                    let now = match process {
-                        Some(_) => Some(String::new()),
-                        None => unsafe { default_speakers() }.map(|(_, id)| id).ok(),
+                    let now = match of {
+                        Of::All => unsafe { default_speakers() }.map(|(_, id)| id).ok(),
+                        _ => Some(String::new()),
                     };
                     if now.is_some() && now != source.as_ref().map(|s| s.id.clone()) {
-                        source = unsafe { open(process, &stopping) }.map_err(|e| eprintln!("{e}")).ok();
+                        source = unsafe { open(of, &stopping) }.map_err(|e| eprintln!("{e}")).ok();
                     }
                 }
                 if let Some(Source { capture, .. }) = &source {
@@ -111,7 +121,7 @@ impl Drop for Loopback {
 struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
-    /// The speakers' id; empty for one program.
+    /// The speakers' id; empty for `Program` and `AllBut`.
     id: String,
     /// Windows signals it when sound is ready. Process loopback wants one; we look every 10 ms.
     _ready: Option<Owned<HANDLE>>,
@@ -166,8 +176,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     }
 }
 
-/// A client for the sound of `process` and the processes it started.
-unsafe fn program_client(process: u32, stopping: &AtomicBool) -> Result<IAudioClient, String> {
+/// A client for the sound of `process` and the ones it started, or of all others.
+unsafe fn program_client(process: u32, mode: PROCESS_LOOPBACK_MODE, stopping: &AtomicBool) -> Result<IAudioClient, String> {
     let err = |e: windows::core::Error| format!("Windows cannot record the sound of one app here. Choose System audio. ({e})");
     // On the heap: if Windows never answers, they stay there for it (see below).
     let params = Box::into_raw(Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -175,7 +185,7 @@ unsafe fn program_client(process: u32, stopping: &AtomicBool) -> Result<IAudioCl
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: process,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode: mode,
             },
         },
     }));
@@ -218,12 +228,13 @@ unsafe fn program_client(process: u32, stopping: &AtomicBool) -> Result<IAudioCl
     }
 }
 
-unsafe fn open(process: Option<u32>, stopping: &AtomicBool) -> Result<Source, String> {
+unsafe fn open(of: Of, stopping: &AtomicBool) -> Result<Source, String> {
     let err = |what: &'static str| move |e: windows::core::Error| format!("sound: {what}: {e}");
     unsafe {
-        let (client, id): (IAudioClient, _) = match process {
-            Some(process) => (program_client(process, stopping)?, String::new()),
-            None => {
+        let (client, id): (IAudioClient, _) = match of {
+            Of::Program(process) => (program_client(process, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, stopping)?, String::new()),
+            Of::AllBut(process) => (program_client(process, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, stopping)?, String::new()),
+            Of::All => {
                 let (speakers, id) = default_speakers().map_err(err("default speakers"))?;
                 (speakers.Activate(CLSCTX_ALL, None).map_err(err("audio client"))?, id)
             }
@@ -240,20 +251,20 @@ unsafe fn open(process: Option<u32>, stopping: &AtomicBool) -> Result<Source, St
         let mut flags = AUDCLNT_STREAMFLAGS_LOOPBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        if process.is_some() {
+        if !matches!(of, Of::All) {
             flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         }
         // 200 ms of room, in 100 ns units.
         client
             .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)
             .map_err(err("open for loopback"))?;
-        let ready = match process {
-            Some(_) => {
+        let ready = match of {
+            Of::All => None,
+            _ => {
                 let event = Owned::new(CreateEventW(None, false, false, None).map_err(err("event"))?);
                 client.SetEventHandle(*event).map_err(err("event"))?;
                 Some(event)
             }
-            None => None,
         };
         let capture: IAudioCaptureClient = client.GetService().map_err(err("capture client"))?;
         client.Start().map_err(err("start"))?;

@@ -176,6 +176,9 @@ fn person(root: &Root, rows: &[Row], at: usize, cx: &mut Context<Root>) -> State
             _ => face.bg(rgba(theme::HOVER)).border_1().border_color(rgba(theme::BORDER_HI)).text_color(rgb(theme::TEXT_DIM)),
         });
     let you = user.id == root.me;
+    let voice = if you { root.voice } else { user.state.voice };
+    let talks = voice == Some(false) && root.talking.contains(&user.id);
+    let face = face.when(talks, |face| face.border_2().border_color(rgb(theme::VOICE)));
     div()
         .id(SharedString::from(user.id.clone())) // the row moves: a click must stay with the person
         .flex_none()
@@ -205,6 +208,10 @@ fn person(root: &Root, rows: &[Row], at: usize, cx: &mut Context<Root>) -> State
                                 .child(note)
                         })),
                 )
+                .children(voice.map(|muted| {
+                    let color = if talks { theme::VOICE } else { theme::TEXT_DIM };
+                    div().flex_none().text_color(rgb(color)).child(sketch::microphone(muted))
+                }))
                 .children(button(root, row, cx)),
         )
         .when(asks, |d| {
@@ -261,7 +268,7 @@ mod tests {
         let user = |text: &str| {
             let (id, state) = text.split_at(1);
             let from = state.strip_prefix('<').map(String::from);
-            let state = State { streaming: state == "!", watching: state == "*" || from.is_some(), from };
+            let state = State { streaming: state == "!", watching: state == "*" || from.is_some(), from, voice: None };
             User { id: id.into(), name: id.into(), state }
         };
         people.split(' ').map(user).collect()
