@@ -129,6 +129,11 @@ pub fn set_webrtc(rows: Vec<(&'static str, String)>) {
     *WEBRTC.lock().unwrap() = rows;
 }
 
+#[cfg(test)]
+pub fn webrtc() -> Vec<(&'static str, String)> {
+    WEBRTC.lock().unwrap().clone()
+}
+
 /// The viewer got one whole frame of `bytes` bytes from the network.
 pub fn frame_received(bytes: usize) {
     RECEIVED.fetch_add(1, Relaxed);

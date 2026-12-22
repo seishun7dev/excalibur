@@ -70,6 +70,8 @@ Mac viewer:     WebRTC -> VideoToolbox -> window
 Windows viewer: WebRTC -> patched webrtc-sys (tap.rs) -> Media Foundation (gpu_decode.rs) -> window
 ```
 
+A viewer can pass the stream on to another viewer, who asks with "Watch from" in the people list. It sends on the video as it came (tap.rs), so only the sound is encoded again.
+
 The WebRTC engine is Google's, through LiveKit's `libwebrtc`.
 
 ## App code
@@ -78,15 +80,18 @@ The WebRTC engine is Google's, through LiveKit's `libwebrtc`.
 |---|---|
 | `main.rs` | The window, its state and its keys |
 | `screens.rs`, `widgets.rs`, `theme.rs`, `sketch.rs`, `textfield.rs` | What you see |
+| `people.rs` | The left pane: who gets the picture from whom |
 | `model.rs` | The choices in the settings. H.264 is the default codec. |
 | `share_picker.rs` | Choose a display, window or app to share |
 | `room.rs`, `signal.rs` | The room and its one server connection |
-| `lk.rs` | The WebRTC links: one encoder for all viewers |
+| `lk.rs` | The WebRTC links: one encoder for all viewers, and passing a stream on |
 | `capture.rs`, `capture/` | Screen and sound capture for each system |
 | `own_encoder.rs`, `own_encoder/` | Video encoder for each system |
 | `hdr.rs`, `tone.rs`, `colors.rs` | HDR to SDR and the Colors window (Mac host) |
-| `tap.rs`, `gpu_decode.rs`, `frame_view.rs` | Windows viewer |
+| `tap.rs` | Received video frames: to pass on, and for the Windows viewer |
+| `gpu_decode.rs`, `frame_view.rs` | Windows viewer |
 | `video_view.rs` | Mac viewer |
+| `reactions.rs` | Emoji over the video. They go through the server's signal relay, so the server needs no change. |
 | `glow.rs`, `awake.rs`, `snapshot.rs` | Video glow, screen stays on, Save frame |
 | `metrics.rs` | The stats panel |
 | `chat.rs`, `store.rs` | Chat history and saved settings |

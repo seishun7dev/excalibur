@@ -7,7 +7,7 @@
 // widgets.rs (buttons, picker), sketch.rs (pencil lines), textfield.rs (text field), screens.rs (welcome and room), share_picker.rs (what to share),
 // store.rs (saved settings), chat.rs (messages and history file), room.rs (the room: server, people, links), lk.rs (engine links),
 // capture.rs + own_encoder.rs (streamer; hdr.rs on the Mac), video_view.rs (Mac view),
-// tap.rs + gpu_decode.rs + frame_view.rs (Windows view), metrics.rs (stats).
+// reactions.rs (emoji over the video), tap.rs + gpu_decode.rs + frame_view.rs (Windows view), metrics.rs (stats).
 
 // Windows: no terminal window with the app (main() prints into the one it was started from).
 #![windows_subsystem = "windows"]
@@ -22,6 +22,8 @@ mod glow;
 mod tap;
 mod snapshot;
 mod own_encoder;
+mod people;
+mod reactions;
 #[cfg(target_os = "macos")]
 mod hdr;
 mod lk;
@@ -78,8 +80,15 @@ pub enum Knock {
 struct Root {
     stats: Entity<StatsView>,
     show_stats: bool,
-    /// The window is full screen: the video alone (read from the window on each draw).
+    /// The video alone fills the screen (worked out on each draw). The app's own full screen,
+    /// from the green window button, keeps the whole room.
     full_screen: bool,
+    /// "Full screen" on the video was pressed.
+    video_only: bool,
+    /// The app was full screen before that: leaving the video goes back there.
+    app_full_screen: bool,
+    /// The window was full screen at the last draw.
+    window_full: bool,
     /// The mouse last moved over the video: in full screen the controls hide after 3 s.
     mouse_moved: Instant,
     /// Has the keyboard when no text field on screen has it, so the shortcuts always work.
@@ -111,6 +120,14 @@ struct Root {
     update: Option<(protocol::Update, update::Step)>,
     users: Vec<User>,
     me: String,
+    /// Who passes the watched stream on to us (their id). None: straight from the streamer.
+    source: Option<String>,
+    /// Who wants to watch through us, and who does (their ids).
+    asking: Vec<String>,
+    passing_to: Vec<String>,
+    people_scroll: ScrollHandle,
+    /// "Tell a friend" was opened while others are here. Alone it is always open.
+    invite_open: bool,
     /// No server connection, since.
     away: Option<Instant>,
     /// "Retry" was pressed at.
@@ -160,8 +177,14 @@ struct Root {
     video: Option<Entity<VideoView>>,
     /// The streamer's preview is hidden by default.
     hide_preview: bool,
+    /// The watched stream's sound is off, until the app closes (lk.rs keeps the same).
+    muted: bool,
+    /// Emoji over the video, and when we last sent one.
+    reactions: Entity<reactions::Reactions>,
+    reacted_at: Option<Instant>,
     settings: Settings,
     settings_open: bool,
+    changes_open: bool,
     /// The Tools section of the settings (stats, logs, save frame): folded at first.
     tools_open: bool,
     share_picker: Option<share_picker::SharePicker>,
@@ -195,6 +218,9 @@ impl Root {
             stats: cx.new(StatsView::new),
             show_stats: false,
             full_screen: false,
+            video_only: false,
+            app_full_screen: false,
+            window_full: false,
             mouse_moved: Instant::now(),
             focus: cx.focus_handle(),
             knock: Knock::Waking,
@@ -213,6 +239,11 @@ impl Root {
             update: None,
             users: Vec::new(),
             me: String::new(),
+            source: None,
+            asking: Vec::new(),
+            passing_to: Vec::new(),
+            people_scroll: ScrollHandle::new(),
+            invite_open: false,
             away: None,
             retried: None,
             toasts: Vec::new(),
@@ -242,6 +273,9 @@ impl Root {
             #[cfg(target_os = "macos")]
             video: None,
             hide_preview: true,
+            muted: false,
+            reactions: cx.new(|_| reactions::Reactions::default()),
+            reacted_at: None,
             settings: Settings {
                 audio: Audio::System,
                 quality: Quality::Full,
@@ -250,6 +284,7 @@ impl Root {
                 sound: Sound::Best,
             },
             settings_open: false,
+            changes_open: false,
             tools_open: false,
             share_picker: None,
             _tasks: Vec::new(),
@@ -440,6 +475,9 @@ impl Root {
             }
             RoomEvent::Refused(error) => {
                 let ended = if self.streaming() { "Your stream ended. " } else { "" };
+                if self.full_screen {
+                    self.toggle_full_screen(window, cx); // the welcome card is not a video
+                }
                 self.close_room(cx);
                 self.knock = Knock::Ready;
                 self.welcome_error = Some(format!("{ended}{}", error.text()));
@@ -452,11 +490,22 @@ impl Root {
             RoomEvent::Chat { name, text } => {
                 self.add_message(name, text, false);
                 self.unread = !self.chat_open;
-                if self.rang_at.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
-                    self.rang_at = Some(Instant::now());
-                    window.play_system_bell();
+                self.ring(window);
+            }
+            RoomEvent::Source(source) => self.source = source,
+            RoomEvent::Forwarding { asking, to } => {
+                let new = asking.iter().find(|id| !self.asking.contains(id)).cloned();
+                (self.asking, self.passing_to) = (asking, to);
+                if let Some(id) = new {
+                    self.ring(window);
+                    people::scroll_to(self, &id);
+                    if self.full_screen && let Some(user) = self.users.iter().find(|u| u.id == id) {
+                        let text = format!("{} wants to watch from you. Press Esc to answer.", user.name);
+                        self.toast(text, cx); // the people list does not show
+                    }
                 }
             }
+            RoomEvent::Reaction(emoji) => return self.reactions.update(cx, |r, cx| r.add(emoji, cx)),
             RoomEvent::Link(state) => self.link = state,
             RoomEvent::StreamStopped(text) => {
                 self.stop_stream(cx);
@@ -472,6 +521,14 @@ impl Root {
             }
         }
         cx.notify();
+    }
+
+    /// The system's bell, at most once a second.
+    fn ring(&mut self, window: &Window) {
+        if self.rang_at.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
+            self.rang_at = Some(Instant::now());
+            window.play_system_bell();
+        }
     }
 
     fn add_message(&mut self, name: String, text: String, mine: bool) {
@@ -493,6 +550,29 @@ impl Root {
         room.send(Cmd::Chat(text.clone())); // the server sends it to the others only
         self.add_message(self.saved.name.clone(), text, true);
         self.chat_input.update(cx, |input, cx| input.set_text("", cx));
+        cx.notify();
+    }
+
+    /// An emoji button: over our own video, and over everyone else's.
+    pub fn react(&mut self, emoji: &'static str, cx: &mut Context<Self>) {
+        let Some(room) = &self.room else { return };
+        if self.reacted_at.is_some_and(|at| at.elapsed() < reactions::PAUSE) {
+            return;
+        }
+        self.reacted_at = Some(Instant::now());
+        if self.away.is_some() {
+            return self.toast("Not sent: no server connection right now. Try again in a moment.".into(), cx);
+        }
+        room.send(Cmd::React(emoji));
+        self.reactions.update(cx, |r, cx| r.add(emoji, cx));
+    }
+
+    /// Mute on the video: the stream's sound, on this computer only.
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        if let Some(room) = &self.room {
+            room.send(Cmd::Mute(self.muted));
+        }
         cx.notify();
     }
 
@@ -556,9 +636,10 @@ impl Root {
             std::thread::spawn(move || drop(room));
         }
         (self.joined, self.away, self.error, self.users) = (false, None, None, Vec::new());
+        (self.asking, self.passing_to, self.invite_open) = (Vec::new(), Vec::new(), false);
         self.toasts.clear();
         self.messages.clear();
-        (self.unread, self.settings_open) = (false, false);
+        (self.unread, self.settings_open, self.changes_open, self.video_only) = (false, false, false, false);
         self.opening_since = None;
         metrics::set_webrtc(Vec::new());
     }
@@ -577,6 +658,7 @@ impl Root {
             self.video = None;
         }
         (self.live_since, self.watching, self.awake, self.leave_asked) = (None, false, None, None);
+        self.source = None;
     }
 
     /// "Retry" beside the status: the next try is now.
@@ -611,9 +693,18 @@ impl Root {
         }
     }
 
+    /// The video alone on the whole screen, and back to what was before: the window, or the app
+    /// in full screen.
     pub fn toggle_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mouse_moved = Instant::now();
-        window.toggle_fullscreen();
+        if !self.full_screen {
+            (self.video_only, self.app_full_screen) = (true, window.is_fullscreen());
+        } else if self.app_full_screen {
+            self.video_only = false;
+        }
+        if !self.app_full_screen {
+            window.toggle_fullscreen();
+        }
         cx.notify();
     }
 
@@ -649,18 +740,29 @@ impl Root {
         cx.notify();
     }
 
-    pub fn start_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Watches the stream, `through` a viewer who passes it on or straight from the streamer
+    /// (None). Also while we watch already: then we change over.
+    pub fn start_watch(&mut self, through: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.room.is_none() {
             return;
         }
+        self.clear_video(cx);
         self.error = None;
         let video = self.start_watching_video(window, cx);
         if let Some(room) = &self.room {
-            room.send(Cmd::Watch(video));
+            room.send(Cmd::Watch { video, through: through.clone() });
         }
-        (self.watching, self.link) = (true, LinkState::Connecting);
+        self.link = if through.is_some() { LinkState::Asking } else { LinkState::Connecting };
+        (self.watching, self.source) = (true, through);
         self.awake = Some(awake::Awake::new());
         cx.notify();
+    }
+
+    /// The buttons beside a person who wants to watch through us, or does.
+    pub fn answer(&mut self, id: String, accept: bool) {
+        if let Some(room) = &self.room {
+            room.send(if accept { Cmd::Accept(id) } else { Cmd::Refuse(id) });
+        }
     }
 
     pub fn stop_watch(&mut self, cx: &mut Context<Self>) {
@@ -856,7 +958,12 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.full_screen = window.is_fullscreen();
+        let window_full = window.is_fullscreen();
+        if self.window_full && !window_full {
+            self.video_only = false; // however the window left full screen
+        }
+        self.window_full = window_full;
+        self.full_screen = self.video_only && window_full;
         if !self.show_controls() && !self.settings_open && self.share_picker.is_none() {
             cx.hide_cursor_until_mouse_moves(); // with the buttons
         }
@@ -873,11 +980,14 @@ impl Render for Root {
             .track_focus(&self.focus)
             .relative()
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
-                if window.is_fullscreen() {
+                if this.full_screen {
                     this.toggle_full_screen(window, cx);
+                } else if this.settings_open || this.changes_open || this.share_picker.is_some() {
+                    (this.settings_open, this.changes_open) = (false, false);
+                    this.close_share_picker(cx);
+                } else if window.is_fullscreen() {
+                    window.toggle_fullscreen();
                 }
-                this.settings_open = false;
-                this.close_share_picker(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleStats, _window, cx| {

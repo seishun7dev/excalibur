@@ -10,10 +10,22 @@ pub const MAX_CHAT: usize = 500;
 
 /// What a person is doing. The app owns it and sends it with each join, so a server
 /// that just woke up rebuilds the room.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub streaming: bool,
     pub watching: bool,
+    /// The id of the person who passes the stream on to them. None: straight from the streamer
+    /// (or an older app or server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+impl State {
+    /// As the server keeps it: `from` only while watching, and no longer than an id.
+    pub fn checked(mut self) -> State {
+        self.from = self.from.filter(|id| self.watching && id.len() <= MAX_NAME);
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +116,19 @@ mod tests {
         assert!(is("0.38.1") && is("0.100.0") && is("1.0.0"));
         assert!(!is("0.38.0") && !is("0.9.0") && !is("v0.39") && !is("0.39/../x"));
         assert!(Update::parse("").is_none() && Update::parse("0.39.0 aa").is_none());
+    }
+
+    /// Apps and servers without `from` must understand the others, and the other way round.
+    #[test]
+    fn state_works_with_older_versions() {
+        let straight = State { watching: true, ..State::default() };
+        let old = r#"{"streaming":false,"watching":true}"#;
+        assert_eq!(serde_json::to_string(&straight).unwrap(), old);
+        assert_eq!(serde_json::from_str::<State>(old).unwrap(), straight);
+        let through = State { from: Some("b".into()), ..straight.clone() };
+        assert_eq!(through.clone().checked(), through);
+        assert_eq!(State { from: Some("b".repeat(65)), ..straight.clone() }.checked(), straight);
+        assert_eq!(State { watching: false, ..through }.checked(), State::default());
     }
 
     #[test]

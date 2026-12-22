@@ -47,20 +47,69 @@
 #include "nvidia/nvidia_decoder_factory.h"
 #endif
 
-// streamer: hand received H.264 and H.265 to the app's own decoder (GPU on Windows).
+// streamer: hand received H.264 and H.265 to the app: to pass on to others, and on Windows also
+// to its own decoder (GPU).
 // The app (Rust) defines these two functions.
 // 1: the app decodes H.264 and H.265 itself. 0: it does not (the engine decodes).
 extern "C" uint32_t streamer_rust_codecs();
-// One whole H.264 or H.265 frame in Annex B form. False: not taken, a keyframe is needed.
-extern "C" bool streamer_video_frame(const uint8_t* data,
-                                     size_t size,
-                                     uint32_t rtp_timestamp,
-                                     bool keyframe,
-                                     int64_t render_time_ms);
+// One whole H.264 or H.265 frame in Annex B form; width and height are 0 when the engine does not
+// know them (they come with keyframes). Returns WEBRTC_VIDEO_CODEC_OK, .._ERROR (not taken, a
+// keyframe is needed) or .._OK_REQUEST_KEYFRAME (taken, and ask the sender for a keyframe).
+extern "C" int32_t streamer_video_frame(const uint8_t* data,
+                                        size_t size,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        bool keyframe,
+                                        int64_t render_time_ms);
 
 namespace livekit_ffi {
 
 namespace {
+
+// streamer: gives one received frame to the app.
+int32_t GiveToApp(const webrtc::EncodedImage& image, int64_t render_time_ms) {
+  return streamer_video_frame(
+      image.data(), image.size(), image._encodedWidth, image._encodedHeight,
+      image.FrameType() == webrtc::VideoFrameType::kVideoFrameKey,
+      render_time_ms);
+}
+
+// streamer: gives each received frame to the app, then decodes it with the engine's own decoder
+// (Mac).
+class TappedDecoder : public webrtc::VideoDecoder {
+ public:
+  explicit TappedDecoder(std::unique_ptr<webrtc::VideoDecoder> decoder)
+      : decoder_(std::move(decoder)) {}
+
+  bool Configure(const Settings& settings) override {
+    return decoder_->Configure(settings);
+  }
+
+  int32_t Decode(const webrtc::EncodedImage& image,
+                 int64_t render_time_ms) override {
+    const int32_t app = GiveToApp(image, render_time_ms);
+    const int32_t decoded = decoder_->Decode(image, render_time_ms);
+    return decoded == WEBRTC_VIDEO_CODEC_OK ? app : decoded;
+  }
+
+  int32_t RegisterDecodeCompleteCallback(
+      webrtc::DecodedImageCallback* callback) override {
+    return decoder_->RegisterDecodeCompleteCallback(callback);
+  }
+
+  int32_t Release() override { return decoder_->Release(); }
+
+  DecoderInfo GetDecoderInfo() const override {
+    return decoder_->GetDecoderInfo();
+  }
+
+  const char* ImplementationName() const override {
+    return decoder_->ImplementationName();
+  }
+
+ private:
+  const std::unique_ptr<webrtc::VideoDecoder> decoder_;
+};
 
 // streamer: a "decoder" that only passes each whole frame (Annex B, with parameter sets before
 // keyframes) to the app. The engine still does everything before this point: jitter buffer,
@@ -73,11 +122,8 @@ class RustDecoder : public webrtc::VideoDecoder {
                  int64_t render_time_ms) override {
     if (image.size() == 0) return WEBRTC_VIDEO_CODEC_ERROR;
     // On an error the engine asks the sender for a keyframe, again and again until one comes.
-    if (!streamer_video_frame(image.data(), image.size(), image.RtpTimestamp(),
-                              image.FrameType() == webrtc::VideoFrameType::kVideoFrameKey,
-                              render_time_ms)) {
-      return WEBRTC_VIDEO_CODEC_ERROR;
-    }
+    const int32_t app = GiveToApp(image, render_time_ms);
+    if (app == WEBRTC_VIDEO_CODEC_ERROR) return app;
     // Tell the engine the frame is done, with a tiny black stand-in picture (the real one
     // is on our GPU). Without this the engine counts every frame as dropped, and its timing
     // (jitter buffer size, freeze detection) goes wrong.
@@ -92,7 +138,7 @@ class RustDecoder : public webrtc::VideoDecoder {
                                      .build();
       callback_->Decoded(frame, std::nullopt, std::nullopt);
     }
-    return WEBRTC_VIDEO_CODEC_OK;
+    return app;
   }
 
   int32_t RegisterDecodeCompleteCallback(
@@ -137,6 +183,13 @@ class RustDecoderFactory : public webrtc::VideoDecoderFactory {
     return std::make_unique<RustDecoder>();
   }
 };
+
+// streamer: the platform decoder for a received stream, with the app listening in.
+std::unique_ptr<webrtc::VideoDecoder> Tapped(
+    std::unique_ptr<webrtc::VideoDecoder> decoder) {
+  if (!decoder || streamer_rust_codecs() != 0) return decoder;  // RustDecoder gives them itself
+  return std::make_unique<TappedDecoder>(std::move(decoder));
+}
 
 // H264Decoder::IsSupported() only reflects the WEBRTC_USE_H264 build flag;
 // desktop prebuilts link an FFmpeg without the H.264 codec, which only
@@ -239,7 +292,7 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
   for (const auto& factory : factories_) {
     for (const auto& supported_format : factory->GetSupportedFormats()) {
       if (supported_format.IsSameCodec(format))
-        return factory->Create(env, format);
+        return Tapped(factory->Create(env, format));
     }
   }
 
@@ -259,7 +312,7 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
         else
           adjusted.parameters.erase("packetization-mode");
         if (sf.IsSameCodec(adjusted))
-          return factory->Create(env, adjusted);
+          return Tapped(factory->Create(env, adjusted));
       }
     }
   }

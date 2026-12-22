@@ -35,9 +35,44 @@ pub fn outline(id: &'static str, color: u32) -> impl IntoElement {
     .inset_0()
 }
 
+/// The round corners.
+pub const CORNER: f32 = 9.0;
+
+/// A line of a tree: down from a circle, then right to the next one.
+pub struct Branch {
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub color: u32,
+    pub dotted: bool,
+}
+
+/// The pencil lines of a tree, from the top left of the parent's content. They take no room, so they
+/// do not make a parent scroll.
+pub fn branches(branches: Vec<Branch>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            for (n, Branch { from, to, color, dotted }) in branches.iter().enumerate() {
+                for pass in 0..if *dotted { 1 } else { 2 } {
+                    let seed = n as u32 * 2 + pass;
+                    let near = |x: f32, y: f32, n: u32| bounds.origin + point(px(x + bend(seed, n)), px(y + bend(seed, n + 1)));
+                    let mut line = if *dotted { PathBuilder::stroke(px(1.6)).dash_array(&[px(3.), px(4.)]) } else { PathBuilder::stroke(px(1.1)) };
+                    line.move_to(near(from.0, from.1, 0));
+                    line.curve_to(near(from.0, to.1 - CORNER, 2), near(from.0, (from.1 + to.1) / 2.0, 4));
+                    line.curve_to(near(to.0, to.1, 6), near(from.0, to.1, 8));
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, Background::from(rgba(*color)));
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 /// One loop around `bounds`: four bent sides with round corners. The ends do not quite meet.
 fn around(line: &mut PathBuilder, bounds: Bounds<Pixels>, seed: u32) {
-    const CORNER: f32 = 9.0;
     let (w, h) = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
     let mut n = 0;
     let mut near = |x: f32, y: f32| -> Point<Pixels> {
@@ -76,31 +111,66 @@ pub fn underline(width: f32, color: u32) -> impl IntoElement {
     .h(px(10.))
 }
 
-/// A download sign: an arrow down into a tray.
-pub fn download(color: u32) -> impl IntoElement {
+/// A small sign, `size` wide and high, in the text color. Points go from 0 to 1.
+fn sign(size: f32, lines: Vec<Vec<(f32, f32)>>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let (w, h) = (bounds.size.width, bounds.size.height);
-            let at = |x: f32, y: f32| bounds.origin + point(w * x, h * y);
-            let lines: [&[(f32, f32)]; 3] = [
-                &[(0.5, 0.05), (0.5, 0.65)],
-                &[(0.22, 0.4), (0.5, 0.68), (0.78, 0.4)],
-                &[(0.08, 0.7), (0.08, 0.95), (0.92, 0.95), (0.92, 0.7)],
-            ];
-            let mut line = PathBuilder::stroke(px(1.8));
-            for points in lines {
-                line.move_to(at(points[0].0, points[0].1));
+            let at = |&(x, y): &(f32, f32)| bounds.origin + point(px(size * x), px(size * y));
+            let mut line = PathBuilder::stroke(px(1.5));
+            for points in &lines {
+                line.move_to(at(&points[0]));
                 for p in &points[1..] {
-                    line.line_to(at(p.0, p.1));
+                    line.line_to(at(p));
                 }
             }
             if let Ok(path) = line.build() {
-                window.paint_path(path, Background::from(rgba(color)));
+                window.paint_path(path, Background::from(window.text_style().color));
             }
         },
     )
-    .size(px(15.))
+    .flex_none()
+    .size(px(size))
+}
+
+/// An arrow down into a tray.
+pub fn download() -> impl IntoElement {
+    sign(
+        15.,
+        vec![
+            vec![(0.5, 0.05), (0.5, 0.65)],
+            vec![(0.22, 0.4), (0.5, 0.68), (0.78, 0.4)],
+            vec![(0.08, 0.7), (0.08, 0.95), (0.92, 0.95), (0.92, 0.7)],
+        ],
+    )
+}
+
+/// The point at `turn` (0 to 1, from the right, clockwise) of a circle around (0.5, `y`).
+fn on_circle(y: f32, radius: f32, turn: f32) -> (f32, f32) {
+    let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+    (0.5 + radius * cos, y + radius * sin)
+}
+
+/// A gear with eight teeth: the settings.
+pub fn gear() -> impl IntoElement {
+    let teeth = (0..=8).flat_map(|tooth| {
+        [(-0.29, 0.34), (-0.17, 0.48), (0.17, 0.48), (0.29, 0.34)].map(|(turn, radius)| on_circle(0.5, radius, (tooth as f32 + turn) / 8.))
+    });
+    let hub = (0..=16).map(|n| on_circle(0.5, 0.15, n as f32 / 16.));
+    sign(17., vec![teeth.collect(), hub.collect()])
+}
+
+/// Three lines with dots: what is new.
+pub fn list() -> impl IntoElement {
+    sign(15., [0.18, 0.5, 0.82].iter().flat_map(|&y| [vec![(0.04, y), (0.14, y)], vec![(0.3, y), (0.96, y)]]).collect())
+}
+
+/// A closed padlock: the room has a password.
+pub fn lock() -> impl IntoElement {
+    let mut bow = vec![(0.26, 0.45)];
+    bow.extend((0..=8).map(|n| on_circle(0.3, 0.24, 0.5 + n as f32 / 16.)));
+    bow.push((0.74, 0.45));
+    sign(13., vec![bow, vec![(0.12, 0.45), (0.88, 0.45), (0.88, 0.94), (0.12, 0.94), (0.12, 0.45), (0.88, 0.45)]])
 }
 
 /// One slightly wavy pencil line over the full width: between sections.

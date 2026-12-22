@@ -128,6 +128,11 @@ pub fn small_button(id: &'static str, label: &'static str) -> Stateful<Div> {
         .child(label)
 }
 
+/// A small button with a drawn sign (sketch.rs).
+pub fn sign_button(id: &'static str, sign: impl IntoElement) -> Stateful<Div> {
+    small_button(id, "").w(px(32.)).px_0().justify_center().child(sign)
+}
+
 // An on/off row: the label, and a small switch on the right.
 pub fn switch(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
     div()

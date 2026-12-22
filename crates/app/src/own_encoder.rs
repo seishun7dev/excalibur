@@ -8,7 +8,7 @@
 // This file: the two encoders and when to use which. mac.rs (VideoToolbox) and windows.rs
 // (Media Foundation, crate win-media): one encoder session each.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::capture::Frame;
 use crate::model;
@@ -33,6 +33,14 @@ const MAX_WAIT: f64 = 0.5;
 /// its first frame is big (1.6 MB). A longer one would hold up the sound and the next pictures.
 const MAX_STILL_WAIT: f64 = 1.0;
 
+/// Keyframe requests this soon after a keyframe are about pictures from before it: it is still on
+/// its way. A viewer that still needs one asks again.
+pub const KEYFRAME_TRAVEL: Duration = Duration::from_millis(500);
+/// A request also waits while the network is busy with what we made, but no longer than this after
+/// the last keyframe: a busy picture keeps the network busy all the time, and a new viewer would
+/// never get its first picture.
+const KEYFRAME_WAIT: Duration = Duration::from_secs(2);
+
 /// Two encoders. Quality is fixed when an encoder starts (changing it later is ignored), so
 /// one is for motion (follows the bitrate) and one for a still screen (near-lossless).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -51,6 +59,12 @@ pub struct Encoder {
     codec: model::Codec,
     /// Bytes the network has not had time to carry yet, as of the Instant.
     waiting: (f64, Instant),
+    /// A viewer asked for a keyframe and has not got one yet; a new viewer did.
+    asked: bool,
+    new_viewer: bool,
+    /// The last keyframe, and the last time the network was behind.
+    key_at: Instant,
+    behind_at: Instant,
 }
 
 // The sessions are used from one task at a time.
@@ -68,6 +82,10 @@ impl Encoder {
             bitrate: 0,
             codec,
             waiting: (0.0, Instant::now()),
+            asked: false,
+            new_viewer: false,
+            key_at: Instant::now(),
+            behind_at: Instant::now(),
         };
         encoder.set_bitrate(bitrate);
         // The session started at this rate, even if the change above was refused.
@@ -93,7 +111,21 @@ impl Encoder {
     /// far bigger than the bitrate allows for one frame, and a viewer with losses asks for one
     /// after another. Sending them all fills the line: more losses, more requests.
     pub fn behind(&mut self) -> bool {
-        self.wait_with(0) > MAX_WAIT
+        let behind = self.wait_with(0) > MAX_WAIT;
+        if behind {
+            self.behind_at = Instant::now();
+        }
+        behind
+    }
+
+    /// Whether the next frame is to be a keyframe. `asked`: a viewer asked just now; `new_viewer`:
+    /// for the first time, which counts at once (one keyframe per link is no burst). Kept until a
+    /// keyframe goes out, so call it also for a picture that is not sent.
+    pub fn keyframe_due(&mut self, asked: bool, new_viewer: bool) -> bool {
+        let since_key = self.key_at.elapsed();
+        self.asked |= asked && since_key >= KEYFRAME_TRAVEL;
+        self.new_viewer |= new_viewer;
+        self.new_viewer || self.asked && (self.behind_at.elapsed() >= KEYFRAME_TRAVEL || since_key >= KEYFRAME_WAIT)
     }
 
     /// How long the network needs for what is waiting and `bytes` more, in seconds.
@@ -128,6 +160,9 @@ impl Encoder {
 
     fn record(&mut self, out: (Vec<u8>, bool)) -> (Vec<u8>, bool) {
         self.waiting.0 += out.0.len() as f64;
+        if out.1 {
+            (self.asked, self.new_viewer, self.key_at) = (false, false, Instant::now());
+        }
         out
     }
 
@@ -194,25 +229,21 @@ mod tests {
             for rate in [14_000_000, 2_200_000] {
                 let mut encoder = Encoder::new(size.0 as u32, size.1 as u32, rate, codec).unwrap();
                 let (mut bytes, mut key, mut other, mut sent) = (0, 0, 0, 0);
-                let mut hear = Instant::now(); // as in lk.rs
                 let began = Instant::now();
                 for i in 0..240u32 {
                     let next = began + Duration::from_micros(16_667 * u64::from(i));
                     std::thread::sleep(next.saturating_duration_since(Instant::now()));
-                    if encoder.behind() {
-                        hear = Instant::now() + Duration::from_millis(500);
+                    let behind = encoder.behind();
+                    let asked = encoder.keyframe_due(i % 15 == 0, false);
+                    if behind {
                         continue;
                     }
-                    let asked = i % 15 == 0 && Instant::now() >= hear;
                     let at = (i as usize % 38).min(38 - i as usize % 38); // there and back
                     let frame = Frame { pixels: pictures[at].pixels.clone(), captured_at: Instant::now() };
                     if let Some((data, is_key)) = encoder.encode(&frame, asked) {
                         (bytes, sent) = (bytes + data.len(), sent + 1);
                         let largest = if is_key { &mut key } else { &mut other };
                         *largest = data.len().max(*largest);
-                        if is_key {
-                            hear = Instant::now() + Duration::from_millis(500);
-                        }
                     }
                 }
                 let seconds = began.elapsed().as_secs_f64();

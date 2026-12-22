@@ -13,9 +13,10 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::capture::Frame;
-use crate::lk::{LinkEvent, Stream, Video, Watch};
+use crate::lk::{self, Forward, LinkEvent, Stream, Video, Viewers, Watch};
 use crate::metrics;
 use crate::model::{Codec, Sound};
+use crate::reactions;
 use crate::signal::{self, Role, Socket};
 
 /// An attempt to enter the room: the open connection and the server's first messages, up to the answer. Dropping it
@@ -27,14 +28,27 @@ pub enum Cmd {
     Reconnect,
     StartStream { frames: async_channel::Receiver<Frame>, codec: Codec, sound: Sound },
     StopStream,
-    Watch(Video),
+    /// `through`: the id of a viewer who is to pass the stream on. None: straight from the streamer.
+    Watch { video: Video, through: Option<String> },
     StopWatch,
+    /// Let this person watch through us, or not (also when they already do).
+    Accept(String),
+    Refuse(String),
     Chat(String),
+    /// Turn the watched stream's sound off or on, for us only.
+    Mute(bool),
+    /// One of `reactions::EMOJI`, to everyone else.
+    React(&'static str),
+    /// As if the link we watch on failed.
+    #[cfg(test)]
+    BreakLink,
 }
 
 /// The link to the stream we watch.
 #[derive(Clone, Copy, PartialEq)]
 pub enum LinkState {
+    /// The person we want to watch through has not answered yet.
+    Asking,
     Connecting,
     Connected,
     /// No packets get through, or the link failed and a new one is on its way.
@@ -57,7 +71,13 @@ pub enum RoomEvent {
     Toast(String),
     /// A chat message from someone else.
     Chat { name: String, text: String },
+    /// Someone else's reaction.
+    Reaction(&'static str),
     Link(LinkState),
+    /// Who passes the stream on to us. None: straight from the streamer.
+    Source(Option<String>),
+    /// Who wants to watch through us, and who does.
+    Forwarding { asking: Vec<String>, to: Vec<String> },
     /// Our stream is over: someone else streams, or the encoder failed.
     StreamStopped(String),
     /// The stream we watched is over. `failed`: something broke, not a normal end.
@@ -115,13 +135,35 @@ fn new_id() -> String {
 
 /// The stream we want to see. It stays while its link is being replaced.
 struct Watching {
+    /// The streamer.
     peer: String,
     name: String,
+    /// Who sends it to us: the streamer, or a viewer who passes it on.
+    source: String,
     video: Video,
     /// The link failed and this is its replacement: a second failure ends the watch.
     replaced: bool,
     /// No link, and the streamer is not in the people list, since.
     missing: Option<Instant>,
+    /// The stream's codec, when we can pass it on: it comes straight from the streamer, whose app
+    /// hears our limit.
+    codec: Option<Codec>,
+    /// Passes it on to others, from the first one who asks.
+    forward: Option<Forward>,
+}
+
+impl Watching {
+    fn straight(&self) -> bool {
+        self.source == self.peer
+    }
+}
+
+/// The people we send to, as the streamer or as one who passes the stream on.
+fn viewers<'a>(stream: &'a mut Option<Stream>, watching: &'a mut Option<Watching>) -> Option<&'a mut Viewers> {
+    match stream {
+        Some(stream) => Some(&mut stream.viewers),
+        None => Some(&mut watching.as_mut()?.forward.as_mut()?.viewers),
+    }
 }
 
 struct RoomTask {
@@ -147,6 +189,8 @@ struct RoomTask {
     watching: Option<Watching>,
     /// The link for `watching`. None: waiting to ask for a new one.
     watch: Option<Watch>,
+    /// What the screen knows of `Forwarding`.
+    told: (Vec<String>, Vec<String>),
     next_link: u64,
     /// Links send their signals here; the room passes them to the current socket.
     outbox: mpsc::UnboundedSender<(String, Value)>,
@@ -180,6 +224,7 @@ impl RoomTask {
             stream: None,
             watching: None,
             watch: None,
+            told: Default::default(),
             next_link: 1,
             outbox,
             report,
@@ -203,6 +248,7 @@ impl RoomTask {
         // Render puts a server to sleep after 15 min without a message.
         let mut keep_awake = tokio::time::interval(Duration::from_secs(5 * 60));
         let mut stats = tokio::time::interval(Duration::from_secs(1));
+        let mut forwarding = tokio::time::interval(Duration::from_millis(200));
         let join = this.join();
         this.attempt = Some(Box::pin(signal::until_awake(move || enter(join.clone()))));
         loop {
@@ -240,6 +286,7 @@ impl RoomTask {
                     this.give_up_missing();
                     this.stats().await;
                 }
+                _ = forwarding.tick() => this.forwarding(),
             }
         }
         // Links first (the factory must outlive them), then the Leave, sent before the socket closes.
@@ -260,7 +307,7 @@ impl RoomTask {
             name: self.name.clone(),
             password: self.password.clone(),
             resume: self.joined,
-            state: self.state,
+            state: self.state.clone(),
         }
     }
 
@@ -312,7 +359,7 @@ impl RoomTask {
 
     fn send_state(&self) {
         if let Some(server) = &self.to_server {
-            server.send(ClientMsg::State(self.state)).ok();
+            server.send(ClientMsg::State(self.state.clone())).ok();
         }
     }
 
@@ -328,7 +375,7 @@ impl RoomTask {
                 // The old ones go first: their drop clears the sound and video outputs.
                 (self.watch, self.watching, self.stream) = (None, None, None);
                 self.stream = Some(Stream::new(&self.factory, frames, codec, sound, self.events.clone()));
-                self.state = State { streaming: true, watching: false };
+                self.state = State { streaming: true, ..State::default() };
                 self.send_state();
             }
             Cmd::StopStream => {
@@ -336,36 +383,118 @@ impl RoomTask {
                 self.state.streaming = false;
                 self.send_state();
             }
-            Cmd::Watch(video) => {
+            Cmd::Watch { video, through } => {
+                self.stop_watching(); // the old ones go first, as above
                 let host = self.users.iter().find(|u| u.state.streaming && u.id != self.me);
                 let Some(host) = host else {
-                    let text = "Nobody is streaming now.".into();
-                    return self.say(RoomEvent::WatchEnded { text, failed: false });
+                    self.end_watch("Nobody is streaming now.".into(), false);
+                    return;
                 };
-                self.watching = Some(Watching { peer: host.id.clone(), name: host.name.clone(), video, replaced: false, missing: None });
-                self.state.watching = true;
-                self.send_state();
-                self.say(RoomEvent::Link(LinkState::Connecting));
+                self.watching = Some(Watching {
+                    peer: host.id.clone(),
+                    name: host.name.clone(),
+                    source: through.clone().unwrap_or_else(|| host.id.clone()),
+                    video,
+                    replaced: false,
+                    missing: None,
+                    codec: None,
+                    forward: None,
+                });
+                self.set_source(through);
                 self.ask_for_stream();
+            }
+            Cmd::Accept(peer) => {
+                if let Some(forward) = self.forward() {
+                    forward.accept(&peer);
+                }
+            }
+            Cmd::Refuse(peer) => {
+                if let Some(forward) = self.forward() {
+                    forward.refuse(&peer);
+                }
             }
             Cmd::Chat(text) => {
                 if let Some(server) = &self.to_server {
                     server.send(ClientMsg::Chat { text }).ok();
                 }
             }
-            Cmd::StopWatch => {
-                if let Some(watch) = self.watch.take() {
-                    let stop = json!({ "type": "stop", "link": watch.link.id });
-                    self.outbox.send((watch.link.peer.clone(), stop)).ok();
+            Cmd::Mute(muted) => lk::set_muted(muted, self.watch.as_ref()),
+            // Through the signal relay, so the server needs no change. An app without reactions
+            // drops it: it names no link.
+            Cmd::React(emoji) => {
+                for user in self.users.iter().filter(|u| u.id != self.me) {
+                    self.outbox.send((user.id.clone(), json!({ "type": "reaction", "emoji": emoji }))).ok();
                 }
-                self.watching = None;
-                self.state.watching = false;
+            }
+            #[cfg(test)]
+            Cmd::BreakLink => {
+                let link = &self.watch.as_ref().expect("a link").link;
+                self.link_event(LinkEvent::Closed(link.peer.clone(), link.id, "test".into()));
+            }
+            Cmd::StopWatch => {
+                self.stop_watching();
+                (self.state.watching, self.state.from) = (false, None);
                 self.send_state();
             }
         }
     }
 
-    /// A new link to the streamer we watch, as soon as a fresh people list shows them streaming.
+    /// Lets go of the stream we watch, and tells the person who sends it.
+    fn stop_watching(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            lk::say_stop(&self.outbox, watch.link.peer.clone(), watch.link.id);
+        }
+        self.watching = None;
+    }
+
+    fn forward(&mut self) -> Option<&mut Forward> {
+        self.watching.as_mut()?.forward.as_mut()
+    }
+
+    /// We watch, through this person or straight from the streamer (None).
+    fn set_source(&mut self, through: Option<String>) {
+        let link = if through.is_some() { LinkState::Asking } else { LinkState::Connecting };
+        (self.state.watching, self.state.from) = (true, None); // `from` once they accept
+        self.send_state();
+        self.say(RoomEvent::Source(through));
+        self.say(RoomEvent::Link(link));
+    }
+
+    /// The person we wanted to watch through does not pass it on (any more): straight from the
+    /// streamer. This does not use up the one replacement of that link.
+    fn go_straight(&mut self) {
+        let name = |id: &str| self.users.iter().find(|u| u.id == id).map_or("The other person", |u| &u.name).to_string();
+        let Some(watching) = &mut self.watching else { return };
+        let text = format!("{} is not passing it on. Now straight from {}.", name(&watching.source), watching.name);
+        watching.source = watching.peer.clone();
+        if let Some(watch) = self.watch.take() {
+            lk::say_stop(&self.outbox, watch.link.peer.clone(), watch.link.id);
+        }
+        self.say(RoomEvent::Toast(text));
+        self.set_source(None);
+        self.ask_for_stream();
+    }
+
+    /// Five times a second: tells the streamer what our viewers can take, and the screen who asks.
+    fn forwarding(&mut self) {
+        let mut now = (Vec::new(), Vec::new());
+        let mut lowest = None;
+        if let Some(forward) = self.forward() {
+            lowest = forward.viewers.lowest();
+            now = (forward.asking(), forward.viewers.links.keys().cloned().collect());
+            now.1.sort();
+        }
+        if let Some(watch) = &mut self.watch {
+            watch.send_limit(lowest.unwrap_or(0));
+        }
+        if self.told != now {
+            self.told = now.clone();
+            self.say(RoomEvent::Forwarding { asking: now.0, to: now.1 });
+        }
+    }
+
+    /// A new link for the stream we watch, as soon as a fresh people list shows the streamer
+    /// streaming.
     fn ask_for_stream(&mut self) {
         let Some(watching) = &self.watching else { return };
         let listed = self.users.iter().any(|u| u.id == watching.peer && u.state.streaming);
@@ -375,8 +504,8 @@ impl RoomTask {
         self.watch = None; // first: its drop clears the sound and video outputs
         let id = self.next_link;
         self.next_link += 1;
-        let (peer, video) = (watching.peer.clone(), watching.video.clone());
-        match Watch::new(&self.factory, peer, id, video, self.outbox.clone(), self.report.clone()) {
+        let (from, of, video) = (watching.source.clone(), watching.peer.clone(), watching.video.clone());
+        match Watch::new(&self.factory, from, id, of, video, self.outbox.clone(), self.report.clone()) {
             Ok(watch) => self.watch = Some(watch),
             Err(error) => self.end_watch(format!("The stream could not start: {error}."), true),
         }
@@ -397,7 +526,7 @@ impl RoomTask {
 
     fn end_watch(&mut self, text: String, failed: bool) {
         (self.watch, self.watching) = (None, None);
-        self.state.watching = false;
+        (self.state.watching, self.state.from) = (false, None);
         self.send_state();
         self.say(RoomEvent::WatchEnded { text, failed });
     }
@@ -422,11 +551,11 @@ impl RoomTask {
             ServerMsg::PeerJoined { name, .. } => self.say(RoomEvent::Toast(format!("{name} joined the room"))),
             ServerMsg::PeerLeft { id, name } => {
                 self.say(RoomEvent::Toast(format!("{name} left the room")));
-                if let Some(stream) = &mut self.stream {
-                    stream.remove_viewer(&id);
-                }
+                self.viewer_gone(&id);
                 if self.watching.as_ref().is_some_and(|w| w.peer == id) {
                     self.end_watch(format!("The stream ended: {name} left the room."), false);
+                } else if self.watching.as_ref().is_some_and(|w| w.source == id) {
+                    self.go_straight();
                 }
             }
             ServerMsg::Signal { from, data } => self.signal(from, &data),
@@ -438,17 +567,11 @@ impl RoomTask {
     /// The people list changed. Links close only on what the list shows, never on who is
     /// missing from it (after a server restart, people come back one by one).
     fn follow_users(&mut self) {
-        let person = |id: &str| self.users.iter().find(|u| u.id == id);
-        if let Some(stream) = &mut self.stream {
-            let gone: Vec<String> = stream
-                .links
-                .keys()
-                .filter(|peer| person(peer).is_some_and(|u| !u.state.watching))
-                .cloned()
-                .collect();
-            for peer in gone {
-                stream.remove_viewer(&peer);
-            }
+        let idle: Vec<String> = self.users.iter().filter(|u| !u.state.watching).map(|u| u.id.clone()).collect();
+        for id in &idle {
+            self.viewer_gone(id);
+        }
+        if self.stream.is_some() {
             // Two streamers (both pressed Start, or a server restart): the higher id stops.
             if let Some(other) = self.users.iter().find(|u| u.state.streaming && u.id < self.me) {
                 let text = format!("{} is already streaming.", other.name);
@@ -459,41 +582,114 @@ impl RoomTask {
             }
         }
         if let Some(watching) = &self.watching {
-            if person(&watching.peer).is_some_and(|u| !u.state.streaming) {
+            let streamer = self.users.iter().find(|u| u.id == watching.peer);
+            if streamer.is_some_and(|u| !u.state.streaming) {
                 self.end_watch(format!("{} stopped sharing.", watching.name), false);
+            } else if !watching.straight() && idle.contains(&watching.source) {
+                self.go_straight();
             } else if self.watch.is_none() {
                 self.ask_for_stream();
             }
         }
     }
 
-    /// A signal for one of our links: by sender and link number. Others are dropped.
+    /// A reaction, or a signal for one of our links: by sender and link number. Others are dropped.
     fn signal(&mut self, from: String, data: &str) {
         let json: Value = serde_json::from_str(data).unwrap_or_default();
+        if json["type"] == "reaction" {
+            if let Some(emoji) = reactions::EMOJI.into_iter().find(|e| json["emoji"] == *e) {
+                self.say(RoomEvent::Reaction(emoji));
+            }
+            return;
+        }
         let Some(link) = json["link"].as_u64() else { return };
-        if let Some(stream) = &mut self.stream {
-            match json["type"].as_str() {
-                Some("request_offer") => {
-                    if let Err(error) = stream.add_viewer(from, link, self.outbox.clone(), self.report.clone()) {
-                        eprintln!("a viewer could not connect: {error}"); // the viewer sees it and asks again
-                    }
-                }
-                Some("stop") => {
-                    if stream.links.get(&from).is_some_and(|l| l.id == link) {
-                        stream.remove_viewer(&from);
-                    }
-                }
-                _ => {
-                    if let Some(l) = stream.links.get(&from).filter(|l| l.id == link) {
-                        l.deliver(json);
-                    }
+        let kind = json["type"].as_str().unwrap_or_default().to_string();
+        // The link we watch on.
+        if self.watch.as_ref().is_some_and(|w| w.link.peer == from && w.link.id == link) {
+            return self.signal_from_source(&kind, json);
+        }
+        match kind.as_str() {
+            "request_offer" => self.asked(from, link, json["of"].as_str()),
+            "stop" => {
+                let theirs = match (&self.stream, &self.watching) {
+                    (Some(stream), _) => stream.viewers.links.get(&from).map(|l| l.id),
+                    (None, Some(Watching { forward: Some(forward), .. })) => forward.link_of(&from),
+                    _ => None,
+                };
+                if theirs == Some(link) {
+                    self.viewer_gone(&from);
                 }
             }
-        } else if let Some(watch) = &self.watch
-            && watch.link.peer == from
-            && watch.link.id == link
+            _ => {
+                if let Some(viewers) = viewers(&mut self.stream, &mut self.watching)
+                    && let Some(l) = viewers.links.get(&from).filter(|l| l.id == link)
+                {
+                    l.deliver(json);
+                }
+            }
+        }
+    }
+
+    /// A signal from the person who sends us the stream.
+    fn signal_from_source(&mut self, kind: &str, json: Value) {
+        let (Some(watch), Some(watching)) = (&self.watch, &mut self.watching) else { return };
+        let (straight, from) = (watching.straight(), watching.source.clone());
+        match kind {
+            // Only somebody who passes a stream on says it.
+            "stop" if !straight => return self.go_straight(),
+            "offer" if straight => {
+                let codec = lk::offered_codec(json["sdp"].as_str().unwrap_or_default());
+                if codec != watching.codec {
+                    watching.forward = None; // our viewers' links are for the old codec
+                }
+                watching.codec = codec;
+            }
+            _ => {}
+        }
+        watch.link.deliver(json);
+        if kind == "offer" && !straight {
+            // They accepted.
+            self.state.from = Some(from);
+            self.send_state();
+            self.say(RoomEvent::Link(LinkState::Connecting));
+        }
+    }
+
+    /// Somebody asks for a link: to our own stream, or through us to the one we watch (`of`, the
+    /// streamer; an older app names nobody and means our own).
+    fn asked(&mut self, from: String, link: u64, of: Option<&str>) {
+        let (outbox, report) = (self.outbox.clone(), self.report.clone());
+        if of.is_none_or(|of| of == self.me) {
+            if let Some(stream) = &mut self.stream
+                && let Err(error) = stream.viewers.add(from, link, outbox, report)
+            {
+                eprintln!("a viewer could not connect: {error}"); // the viewer sees it and asks again
+            }
+            return;
+        }
+        if let Some(watching) = &mut self.watching
+            && watching.straight()
+            && of == Some(&watching.peer)
+            && let Some(codec) = watching.codec
         {
-            watch.link.deliver(json);
+            let forward = watching.forward.get_or_insert_with(|| {
+                let mut forward = Forward::new(&self.factory, codec, outbox, report);
+                if let Some(watch) = &self.watch {
+                    forward.listen(watch);
+                }
+                forward
+            });
+            return forward.ask(from, link);
+        }
+        lk::say_stop(&outbox, from, link);
+    }
+
+    /// A viewer of ours is gone, or one who asked.
+    fn viewer_gone(&mut self, peer: &str) {
+        if let Some(stream) = &mut self.stream {
+            stream.viewers.remove(peer);
+        } else if let Some(forward) = self.forward() {
+            forward.gone(peer);
         }
     }
 
@@ -503,24 +699,26 @@ impl RoomTask {
             LinkEvent::Interrupted(peer, id) => (peer, *id, Some(LinkState::Interrupted)),
             LinkEvent::Closed(peer, id, _) => (peer, *id, None),
         };
-        if let Some(stream) = &mut self.stream
-            && stream.links.get(peer).is_some_and(|l| l.id == id)
+        if let Some(viewers) = viewers(&mut self.stream, &mut self.watching)
+            && viewers.links.get(peer).is_some_and(|l| l.id == id)
         {
             match state {
-                Some(state) => stream.set_connected(peer, state == LinkState::Connected),
-                None => stream.remove_viewer(peer),
+                Some(state) => viewers.set_connected(peer, state == LinkState::Connected),
+                None => viewers.remove(peer),
             }
         }
-        if self.watch.as_ref().is_none_or(|w| w.link.peer != *peer || w.link.id != id) {
-            return;
-        }
+        let Some(watch) = self.watch.as_ref().filter(|w| w.link.peer == *peer && w.link.id == id) else { return };
         let Some(watching) = &mut self.watching else { return };
         match event {
             LinkEvent::Connected(..) => {
                 watching.replaced = false;
+                if let Some(forward) = &mut watching.forward {
+                    forward.listen(watch); // a new link brings a new sound track
+                }
                 self.say(RoomEvent::Link(LinkState::Connected));
             }
             LinkEvent::Interrupted(..) => self.say(RoomEvent::Link(LinkState::Interrupted)),
+            LinkEvent::Closed(..) if !watching.straight() => self.go_straight(),
             LinkEvent::Closed(.., reason) if watching.replaced => {
                 self.end_watch(format!("The stream stopped: {reason}."), true);
             }
@@ -540,15 +738,17 @@ impl RoomTask {
             return metrics::set_webrtc(Vec::new());
         }
         let mut rows = Vec::new();
-        if let Some(stream) = &mut self.stream {
-            let sound = stream.sound;
-            for link in stream.links.values_mut() {
-                let name = self.users.iter().find(|u| u.id == link.peer).map_or("?".to_string(), |u| u.name.clone());
-                rows.push(("viewer", name));
+        let name = |id: &str| self.users.iter().find(|u| u.id == id).map_or("?".to_string(), |u| u.name.clone());
+        let through = self.watching.as_ref().filter(|w| !w.straight()).map(|w| name(&w.source));
+        if let Some(viewers) = viewers(&mut self.stream, &mut self.watching) {
+            let sound = viewers.sound;
+            for link in viewers.links.values_mut() {
+                rows.push(("viewer", name(&link.peer)));
                 rows.extend(link.stats(Role::Host, sound).await);
             }
         }
         if let Some(watch) = &mut self.watch {
+            rows.extend(through.map(|name| ("from", name)));
             rows.extend(watch.link.stats(Role::Viewer, 0).await);
         }
         metrics::set_webrtc(rows);
@@ -641,7 +841,7 @@ mod tests {
         let (report, _reports) = mpsc::unbounded_channel();
         let mut room = RoomTask::new("Ben".into(), "R".into(), String::new(), events, outbox, report);
         let anna = |streaming| ServerMsg::Users {
-            users: vec![User { id: "a".into(), name: "Anna".into(), state: State { streaming, watching: false } }],
+            users: vec![User { id: "a".into(), name: "Anna".into(), state: State { streaming, ..State::default() } }],
         };
         let ended = || std::iter::from_fn(|| said.try_recv().ok()).find_map(|e| match e {
             RoomEvent::WatchEnded { failed, .. } => Some(failed),
@@ -651,7 +851,7 @@ mod tests {
         let closed = |id: u64| LinkEvent::Closed("a".into(), id, "test".into());
         let (video, _frames) = async_channel::bounded(1);
         assert!(room.server(anna(true)));
-        room.command(Cmd::Watch(Video::Receive(video.clone())));
+        room.command(Cmd::Watch { video: Video::Receive(video.clone()), through: None });
         assert_eq!(id(&room), Some(1));
 
         // The server is away when the link fails: the new link waits for the list.
@@ -666,7 +866,7 @@ mod tests {
         assert_eq!((id(&room), ended(), room.state.watching), (None, Some(true), false));
 
         // The streamer vanished without a goodbye: wait a minute, then end.
-        room.command(Cmd::Watch(Video::Receive(video.clone())));
+        room.command(Cmd::Watch { video: Video::Receive(video.clone()), through: None });
         assert!(room.server(ServerMsg::Users { users: Vec::new() }));
         room.link_event(closed(3));
         room.give_up_missing();
@@ -677,7 +877,7 @@ mod tests {
         assert!(room.server(anna(true)));
 
         // The streamer stops: a normal end, and the video sender is let go.
-        room.command(Cmd::Watch(Video::Receive(video.clone())));
+        room.command(Cmd::Watch { video: Video::Receive(video.clone()), through: None });
         assert!(room.server(anna(false)));
         assert_eq!((id(&room), ended()), (None, Some(false)));
         assert!(room.watching.is_none());
@@ -688,7 +888,156 @@ mod tests {
         assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 120, 120]);
     }
 
-    /// Two people in one room: a message reaches the other one only, with the sender's name.
+    #[cfg(target_os = "macos")]
+    fn person(id: &str, state: State) -> User {
+        User { id: id.into(), name: id.to_uppercase(), state }
+    }
+
+    /// The signals a room sent: to whom, what kind, and the link number.
+    #[cfg(target_os = "macos")]
+    fn sent(out: &mut mpsc::UnboundedReceiver<(String, Value)>) -> Vec<(String, String, u64)> {
+        std::iter::from_fn(|| out.try_recv().ok())
+            .filter(|(_, json)| json["type"] != "candidate" && json["type"] != "offer")
+            .map(|(to, json)| (to, json["type"].as_str().unwrap().into(), json["link"].as_u64().unwrap()))
+            .collect()
+    }
+
+    /// We are B: c gets nothing before our yes, and has to ask again after our no.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn passing_a_stream_on_needs_a_yes() {
+        let (events, _said) = async_channel::unbounded();
+        let (outbox, mut out) = mpsc::unbounded_channel();
+        let (report, _reports) = mpsc::unbounded_channel();
+        let mut room = RoomTask::new("Ben".into(), "R".into(), String::new(), events, outbox, report);
+        let watching = State { watching: true, ..State::default() };
+        let list = vec![person("a", State { streaming: true, ..State::default() }), person("c", watching.clone()), person("d", watching)];
+        let ask = |of: &str, link: u64| format!(r#"{{"type":"request_offer","link":{link},"of":"{of}"}}"#);
+        let stop = |to: &str, link: u64| (to.to_string(), "stop".to_string(), link);
+        let told = |room: &mut RoomTask| {
+            room.forwarding();
+            room.told.clone()
+        };
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let (video, _frames) = async_channel::bounded(1);
+        room.server(ServerMsg::Users { users: list.clone() });
+        room.command(Cmd::Watch { video: Video::Receive(video), through: None });
+        // No offer from the streamer yet, or an older streamer: we cannot pass it on.
+        room.signal("c".into(), &ask("a", 7));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(sent(&mut out).contains(&stop("c", 7)));
+        room.signal("a".into(), r#"{"type":"offer","link":1,"sdp":"m=application 9\r\na=rtpmap:96 H264/90000"}"#);
+
+        room.signal("c".into(), &ask("a", 8));
+        room.signal("d".into(), &ask("a", 1));
+        assert_eq!(told(&mut room), (ids(&["c", "d"]), ids(&[])), "nobody gets it before the yes");
+        room.signal("c".into(), &ask("x", 9)); // somebody else's stream
+        assert_eq!(sent(&mut out), [stop("c", 9)]);
+        room.command(Cmd::Accept("c".into()));
+        assert_eq!(told(&mut room), (ids(&["d"]), ids(&["c"])));
+        room.command(Cmd::Accept("nobody".into()));
+
+        // Our own link is replaced: c's stays.
+        room.command(Cmd::BreakLink);
+        assert_eq!((room.watch.as_ref().unwrap().link.id, told(&mut room).1), (2, ids(&["c"])));
+        room.signal("c".into(), r#"{"type":"stop","link":7}"#); // an old link of theirs
+        assert_eq!(told(&mut room).1, ids(&["c"]));
+
+        tokio::time::sleep(Duration::from_millis(50)).await; // our new link's request goes out
+        sent(&mut out);
+        room.command(Cmd::Refuse("c".into()));
+        assert_eq!((told(&mut room), sent(&mut out)), ((ids(&["d"]), ids(&[])), vec![stop("c", 8)]));
+        room.signal("c".into(), &ask("a", 10));
+        assert_eq!(told(&mut room), (ids(&["d", "c"]), ids(&[])), "a yes does not last");
+        // d gives up; c is no longer watching.
+        room.signal("d".into(), r#"{"type":"stop","link":1}"#);
+        assert_eq!(told(&mut room).0, ids(&["c"]));
+        room.server(ServerMsg::Users { users: vec![list[0].clone(), person("c", State::default()), list[2].clone()] });
+        assert_eq!(told(&mut room), Default::default());
+
+        // We stop, or start our own stream: whoever watches or waits goes to the streamer.
+        room.signal("c".into(), &ask("a", 11));
+        room.command(Cmd::Accept("c".into()));
+        room.signal("d".into(), &ask("a", 2));
+        sent(&mut out);
+        room.command(Cmd::StopWatch);
+        assert_eq!(sent(&mut out), [stop("a", 2), stop("d", 2), stop("c", 11)]);
+        assert_eq!(told(&mut room), Default::default());
+        let (_frames, frames) = async_channel::bounded(1);
+        room.command(Cmd::StartStream { frames, codec: Codec::H264, sound: Sound::Best });
+        room.signal("c".into(), &ask("a", 12));
+        assert_eq!(sent(&mut out), [stop("c", 12)], "c must not get our screen instead");
+        room.signal("c".into(), &ask(&room.me.clone(), 13));
+        assert_eq!(room.stream.as_ref().unwrap().viewers.links["c"].id, 13);
+    }
+
+    /// We are C: whatever goes wrong with b, we go to a, once, and b hears that we left.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_forwarder_leads_to_the_streamer() {
+        let (events, said) = async_channel::unbounded();
+        let (outbox, mut out) = mpsc::unbounded_channel();
+        let (report, _reports) = mpsc::unbounded_channel();
+        let mut room = RoomTask::new("Cara".into(), "R".into(), String::new(), events, outbox, report);
+        let a = person("a", State { streaming: true, ..State::default() });
+        let b = person("b", State { watching: true, ..State::default() });
+        let all = ServerMsg::Users { users: vec![a.clone(), b.clone()] };
+        let (video, _frames) = async_channel::bounded(1);
+        type Trouble = fn(&mut RoomTask, u64);
+        let troubles: [(&str, Trouble); 4] = [
+            ("stop", |room, link| room.signal("b".into(), &format!(r#"{{"type":"stop","link":{link}}}"#))),
+            ("link", |room, link| room.link_event(LinkEvent::Closed("b".into(), link, "test".into()))),
+            ("left", |room, _| _ = room.server(ServerMsg::PeerLeft { id: "b".into(), name: "B".into() })),
+            ("list", |room, _| {
+                let a = person("a", State { streaming: true, ..State::default() });
+                room.server(ServerMsg::Users { users: vec![a, person("b", State::default())] });
+            }),
+        ];
+        for (what, trouble) in troubles {
+            room.server(all.clone());
+            room.command(Cmd::Watch { video: Video::Receive(video.clone()), through: Some("b".into()) });
+            let link = room.watch.as_ref().unwrap().link.id;
+            assert_eq!((room.watch.as_ref().unwrap().link.peer.as_str(), &room.state.from), ("b", &None), "not accepted yet");
+            room.signal("b".into(), &format!(r#"{{"type":"offer","link":{link},"sdp":""}}"#));
+            assert_eq!(room.state.from.as_deref(), Some("b"));
+            // b is missing from the list (a server restart): that alone means nothing.
+            room.server(ServerMsg::Users { users: vec![a.clone()] });
+            assert_eq!(room.watch.as_ref().unwrap().link.id, link, "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sent(&mut out);
+            while said.try_recv().is_ok() {}
+            trouble(&mut room, link);
+            let now = &room.watch.as_ref().unwrap().link;
+            assert_eq!((now.peer.as_str(), now.id, &room.state.from), ("a", link + 1, &None), "{what}");
+            assert!(!room.watching.as_ref().unwrap().replaced, "{what}: the streamer's link keeps its second try");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let signals = sent(&mut out);
+            assert_eq!(signals, [("b".into(), "stop".into(), link), ("a".into(), "request_offer".into(), link + 1)], "{what}");
+            let toasts = std::iter::from_fn(|| said.try_recv().ok()).filter(|e| matches!(e, RoomEvent::Toast(t) if t.contains("Now straight from A"))).count();
+            assert_eq!(toasts, 1, "{what}");
+            room.signal("a".into(), &format!(r#"{{"type":"stop","link":{}}}"#, link + 1)); // as today: no meaning
+            assert_eq!(room.watch.as_ref().unwrap().link.id, link + 1);
+        }
+    }
+
+    /// Another app's data: only our own emoji go on screen.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_unknown_reaction_is_dropped() {
+        let (events, said) = async_channel::unbounded();
+        let (outbox, _out) = mpsc::unbounded_channel();
+        let (report, _reports) = mpsc::unbounded_channel();
+        let mut room = RoomTask::new("Ben".into(), "R".into(), String::new(), events, outbox, report);
+        for data in [r#"{"type":"reaction","emoji":"any text"}"#, r#"{"type":"reaction"}"#, "junk"] {
+            room.signal("a".into(), data);
+        }
+        assert!(said.try_recv().is_err());
+        room.signal("a".into(), r#"{"type":"reaction","emoji":"🔥"}"#);
+        assert!(matches!(said.try_recv(), Ok(RoomEvent::Reaction("🔥"))));
+    }
+
+    /// Two people in one room: a message reaches the other one only, with the sender's name. So
+    /// does a reaction.
     #[test]
     #[ignore = "needs the signalling server on port 3999"]
     fn chat_reaches_the_other() {
@@ -714,9 +1063,11 @@ mod tests {
         assert!(wait(&anna_events, &both) && wait(&ben_events, &both));
         anna.send(Cmd::Chat("hello é".into()));
         assert!(wait(&ben_events, &|e| matches!(e, RoomEvent::Chat { name, text } if name == "Anna" && text == "hello é")));
+        anna.send(Cmd::React("🎉"));
+        assert!(wait(&ben_events, &|e| matches!(e, RoomEvent::Reaction("🎉"))));
         std::thread::sleep(Duration::from_millis(200));
         while let Ok(event) = anna_events.try_recv() {
-            assert!(!matches!(event, RoomEvent::Chat { .. }), "the sender got its own message back");
+            assert!(!matches!(event, RoomEvent::Chat { .. } | RoomEvent::Reaction(_)), "the sender got its own message back");
         }
     }
 }

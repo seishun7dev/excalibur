@@ -79,7 +79,7 @@ async fn rooms() {
     users(&mut b).await;
 
     // State, relay (the server sets `from`), chat (not echoed to the sender).
-    send(&mut b, ClientMsg::State(State { streaming: true, watching: false })).await;
+    send(&mut b, ClientMsg::State(State { streaming: true, ..State::default() })).await;
     assert!(users(&mut a).await.iter().find(|u| u.id == "B").unwrap().state.streaming);
     users(&mut b).await;
     send(&mut a, ClientMsg::Signal { to: "B".into(), data: "hi".into() }).await;
@@ -89,11 +89,11 @@ async fn rooms() {
 
     // A reconnect: same id, new socket, resume. Quiet for the others; the old socket closes.
     let mut b2 = connect().await;
-    let kept = State { streaming: true, watching: false };
-    send(&mut b2, join("rt", "B", "pw", Some(kept))).await;
+    let kept = State { watching: true, from: Some("A".into()), ..State::default() };
+    send(&mut b2, join("rt", "B", "pw", Some(kept.clone()))).await;
     assert!(matches!(recv(&mut b2).await, ServerMsg::Joined { .. }));
     let list = users(&mut a).await;
-    assert_eq!((list.len(), list.iter().find(|u| u.id == "B").unwrap().state), (2, kept));
+    assert_eq!((list.len(), &list.iter().find(|u| u.id == "B").unwrap().state), (2, &kept));
     assert_eq!(next(&mut b).await, None);
     users(&mut b2).await;
 

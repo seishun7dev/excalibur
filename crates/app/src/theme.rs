@@ -21,6 +21,8 @@ pub const ACCENT_SUB: u32 = 0xe6a35f24;
 pub const ACCENT_RING: u32 = 0xe6a35f52;
 /// Background glow: soft amber light around the welcome card and the video.
 pub const GLOW: u32 = 0xe6a35f2e;
+/// The light around the streamer in the people list.
+pub const LAMP: u32 = 0xe6a35fb0;
 pub const DANGER_SUB: u32 = 0xe07b6a1f;
 pub const DANGER_RING: u32 = 0xe07b6a52;
 /// Pencil lines (sketch.rs): on dark, on the amber button, for the chosen option, on red.
@@ -39,10 +41,12 @@ pub const FONT_UI: &str = "Inter";
 pub const FONT_BRAND: &str = "Instrument Serif";
 pub const FONT_MONO: &str = "JetBrains Mono";
 
-/// Loads the three fonts. Call once at start, before the first window.
+/// Loads the fonts. Call once at start, before the first window.
 pub fn load_fonts(cx: &gpui::App) {
     let fonts = [
         include_bytes!("../assets/fonts/Inter.ttf").as_slice(),
+        // Weight 600 of the file above, computed from it: on Mac, gpui takes one weight from each file.
+        include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice(),
         include_bytes!("../assets/fonts/InstrumentSerif-Regular.ttf").as_slice(),
         include_bytes!("../assets/fonts/JetBrainsMono.ttf").as_slice(),
     ];
@@ -54,6 +58,8 @@ pub fn load_fonts(cx: &gpui::App) {
 // Type scale in pixels (the web page's sizes). Screens use only these.
 /// The welcome title.
 pub const SIZE_DISPLAY: f32 = 44.;
+/// An emoji that floats over the video.
+pub const SIZE_REACTION: f32 = 40.;
 /// The name in the top bar.
 pub const SIZE_BRAND: f32 = 22.;
 /// Main buttons and text fields.

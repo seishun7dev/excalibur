@@ -11,23 +11,27 @@
 // What stays ours: the room (room.rs), capture, compressing the video (own_encoder.rs), the
 // Windows viewer's decoder (tap.rs), and drawing.
 //
-// This file: one `Link` per peer connection, the streamer's `Stream` (one encoder, one link per
-// viewer) and the viewer's `Watch` (one link). Links send their signals to the room, which
+// This file: one `Link` per peer connection, `Viewers` (one link per viewer), the streamer's
+// `Stream` (one encoder for its `Viewers`), the viewer's `Watch` (one link) and `Forward` (a
+// viewer that passes the stream on to `Viewers` of its own, with no second video encode). Links send their signals to the room, which
 // passes them to the server, so a reconnect never touches a link.
 //
 // Order of events for one link:
-// 1. The viewer sends {"type":"request_offer","link":n} to the streamer, as the web page does.
-// 2. The streamer makes link n and an offer; the viewer answers. Network addresses follow one
+// 1. The viewer sends {"type":"request_offer","link":n,"of":streamer} to the streamer, or to a
+//    viewer that is to pass the stream on.
+// 2. That person makes link n and an offer; the viewer answers. Network addresses follow one
 //    by one as {"type":"candidate",..} (trickle ICE, as in Chrome). Every message carries n.
 // 3. The engine opens a direct path (STUN only) and video starts.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
 use futures_util::StreamExt;
 use libwebrtc::audio_source::native::NativeAudioSource;
+use libwebrtc::audio_stream::native::NativeAudioStream;
+use libwebrtc::data_channel::{DataChannel, DataChannelInit};
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::prelude::*;
 use libwebrtc::stats::{IceCandidateType, QualityLimitationReason, RtcStats};
@@ -45,6 +49,8 @@ use crate::signal::Role;
 
 /// How long a link may take to connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a person may take to accept that we watch through them.
+pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bitrate: the engine starts at START and goes up to MAX while the network carries it.
 const START_BITRATE: u64 = 20_000_000;
@@ -71,6 +77,21 @@ pub enum Video {
     /// decoder.
     #[cfg(windows)]
     ReceiveEncoded(async_channel::Sender<Vec<u8>>),
+}
+
+/// The viewer turned the stream's sound off. Kept over a replaced link and the next stream.
+static MUTED: Mutex<bool> = Mutex::new(false);
+
+/// Turns a viewer link's received sound on or off, as `MUTED` says. The engine keeps receiving
+/// it, so it comes back at once and in sync. The lock is held to the end: a new link and the
+/// button cannot leave an old value.
+fn apply_mute(pc: &PeerConnection) {
+    let muted = MUTED.lock().unwrap();
+    for receiver in pc.receivers() {
+        if let Some(MediaStreamTrack::Audio(track)) = receiver.track() {
+            track.set_enabled(!*muted);
+        }
+    }
 }
 
 /// A signal a link sends: (to, JSON). The room passes it to the server.
@@ -150,7 +171,8 @@ fn new_pc(factory: &PeerConnectionFactory) -> Result<(PeerConnection, mpsc::Unbo
     Ok((pc, events))
 }
 
-/// Starts the task of a link whose connection is set up.
+/// Starts the task of a link whose connection is set up. `of`: whose stream a viewer wants, `peer`'s
+/// own or one that `peer` passes on.
 #[allow(clippy::too_many_arguments)]
 fn start_link(
     pc: PeerConnection,
@@ -158,6 +180,7 @@ fn start_link(
     role: Role,
     peer: String,
     id: u64,
+    of: String,
     sound: u32,
     outbox: Outbox,
     report: mpsc::UnboundedSender<LinkEvent>,
@@ -166,7 +189,7 @@ fn start_link(
     let task = {
         let (pc, peer) = (pc.clone(), peer.clone());
         tokio::spawn(async move {
-            let reason = match run_link(&pc, events, from_peer, role, &peer, id, sound, &outbox, &report).await {
+            let reason = match run_link(&pc, events, from_peer, role, &peer, id, &of, sound, &outbox, &report).await {
                 Ok(()) => "the connection failed".to_string(),
                 Err(error) => error.to_string(),
             };
@@ -185,6 +208,7 @@ async fn run_link(
     role: Role,
     peer: &str,
     id: u64,
+    of: &str,
     sound: u32,
     outbox: &Outbox,
     report: &mpsc::UnboundedSender<LinkEvent>,
@@ -201,14 +225,15 @@ async fn run_link(
             pc.set_local_description(offer).await?;
             send(json!({ "type": "offer", "sdp": sdp }));
         }
-        Role::Viewer => send(json!({ "type": "request_offer" })),
+        Role::Viewer => send(json!({ "type": "request_offer", "of": of })),
     }
 
     // Addresses that arrive before the other description cannot be used yet: they wait here.
     let mut waiting: Vec<IceCandidate> = Vec::new();
     let mut remote_set = false;
     let mut connected = false;
-    let deadline = tokio::time::sleep(CONNECT_TIMEOUT);
+    let must_accept = role == Role::Viewer && of != peer;
+    let deadline = tokio::time::sleep(if must_accept { ACCEPT_TIMEOUT } else { CONNECT_TIMEOUT });
     tokio::pin!(deadline);
     loop {
         tokio::select! {
@@ -247,9 +272,13 @@ async fn run_link(
                         }
                     }
                     Some("offer") if role == Role::Viewer && !remote_set => {
+                        if must_accept {
+                            deadline.as_mut().reset(tokio::time::Instant::now() + CONNECT_TIMEOUT);
+                        }
                         let offer = SessionDescription::parse(&text("sdp"), SdpType::Offer)
                             .map_err(|e| format!("bad offer: {e:?}"))?;
                         pc.set_remote_description(offer).await?;
+                        apply_mute(pc); // before the first sound
                         let answer = pc.create_answer(AnswerOptions::default()).await?;
                         // Our own copy needs stereo=1 too: the engine's Opus decoder reads it
                         // from here and decodes mono without it. The streamer sets the bitrate.
@@ -286,13 +315,44 @@ struct ViewerSource {
     source: NativeVideoSource,
     /// The link's last bitrate target (none yet: not counted).
     target: Option<i32>,
-    /// False while no packets get through: its target falls to the floor and would take the
-    /// other viewers' quality with it.
-    connected: bool,
+    /// None: the link is not up yet, and a frame for it would be lost (the first is a big
+    /// keyframe). Some(false) while no packets get through: its target falls to the floor and
+    /// would take the other viewers' quality with it.
+    connected: Option<bool>,
+    /// It has asked for its first keyframe.
+    asked: bool,
+    /// The lowest target of the people this viewer passes the stream on to, in bit/s (0: none).
+    limit: Arc<AtomicU32>,
+    /// Brings `limit`. Closed when dropped.
+    _limits: DataChannel,
 }
 
-/// The streamer's side: one encoder, one link per viewer. Dropping it stops all of it.
-pub struct Stream {
+impl ViewerSource {
+    /// What this viewer can take, with those behind it.
+    fn wants(&self) -> Option<i32> {
+        let limit = Some(self.limit.load(Relaxed) as i32).filter(|l| *l > 0);
+        [self.target, limit].into_iter().flatten().min()
+    }
+}
+
+/// A limit from a viewer's app, in bit/s. Not under half of what the engine itself goes down to:
+/// one wrong number must not end the picture for everyone.
+fn read_limit(data: &[u8]) -> Option<u32> {
+    let limit: u32 = std::str::from_utf8(data).ok()?.parse().ok()?;
+    Some(if limit == 0 { 0 } else { limit.clamp(MIN_BITRATE as u32 / 2, MAX_BITRATE as u32) })
+}
+
+/// The codec in a streamer's offer. None: an older app, which would not hear the limit, so its
+/// stream is not passed on (Forward).
+pub fn offered_codec(sdp: &str) -> Option<Codec> {
+    let hears_limits = sdp.contains("m=application ");
+    let codec = if sdp.contains(" H265/90000") { Codec::H265 } else { Codec::H264 };
+    (hears_limits && (codec == Codec::H265 || sdp.contains(" H264/90000"))).then_some(codec)
+}
+
+/// The people we send to: one link and one video source each, and one sound track for all.
+/// Where the video comes from is not its business, so it sets nothing in the capture.
+pub struct Viewers {
     factory: PeerConnectionFactory,
     codec: Codec,
     /// Sound picker setting (Sound::max_bitrate), applied to each viewer's answer.
@@ -301,7 +361,129 @@ pub struct Stream {
     /// One sound track, added to every link.
     sound_track: RtcAudioTrack,
     pub links: HashMap<String, Link>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Viewers {
+    /// No viewers yet. The sound for all of them goes into the returned source.
+    fn new(factory: &PeerConnectionFactory, codec: Codec, sound: u32) -> (Viewers, NativeAudioSource) {
+        use libwebrtc::audio_source::AudioSourceOptions;
+        // Voice-call processing off: it cuts and pumps music.
+        let options = AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false };
+        let source = NativeAudioSource::new(options, capture::AUDIO_RATE, capture::AUDIO_CHANNELS, 0);
+        let sound_track = factory.create_audio_track("sound", source.clone());
+        let (factory, sources) = (factory.clone(), Arc::default());
+        (Viewers { factory, codec, sound, sources, sound_track, links: HashMap::new() }, source)
+    }
+
+    /// A viewer asked for an offer: a new link for it (in place of its old one).
+    pub fn add(
+        &mut self,
+        peer: String,
+        id: u64,
+        outbox: Outbox,
+        report: mpsc::UnboundedSender<LinkEvent>,
+    ) -> Result<(), Error> {
+        self.remove(&peer);
+        let (pc, events) = new_pc(&self.factory)?;
+        let source = add_screen_track(&self.factory, &pc, self.codec)?;
+        add_sound_track(&self.factory, &pc, &self.sound_track)?;
+        // Between the two computers, not through our server: it changes often, and it must work
+        // while the server is away.
+        let limits = pc.create_data_channel("limit", DataChannelInit::default())?;
+        let limit = Arc::new(AtomicU32::new(0));
+        let heard = limit.clone();
+        limits.on_message(Some(Box::new(move |message| {
+            if let Some(limit) = read_limit(message.data) {
+                heard.store(limit, Relaxed);
+            }
+        })));
+        let viewer = ViewerSource { peer: peer.clone(), source, target: None, connected: None, asked: false, limit, _limits: limits };
+        self.sources.lock().unwrap().push(viewer);
+        let link = start_link(pc, events, Role::Host, peer.clone(), id, String::new(), self.sound, outbox, report);
+        self.links.insert(peer, link);
+        Ok(())
+    }
+
+    /// Closes a viewer's link. The bitrate follows the others' targets from the next frame.
+    pub fn remove(&mut self, peer: &str) {
+        self.links.remove(peer);
+        let gone: Vec<_> = self.sources.lock().unwrap().extract_if(.., |s| s.peer == peer).collect();
+        drop(gone); // not under the lock: it waits for the engine's threads, which may wait for the lock
+    }
+
+    /// The lowest target of the connected viewers.
+    pub fn lowest(&self) -> Option<i32> {
+        lowest(&self.sources.lock().unwrap())
+    }
+
+    pub fn set_connected(&self, peer: &str, connected: bool) {
+        if let Some(s) = self.sources.lock().unwrap().iter_mut().find(|s| s.peer == peer) {
+            s.connected = Some(connected);
+        }
+    }
+}
+
+fn lowest(sources: &[ViewerSource]) -> Option<i32> {
+    sources.iter().filter(|s| s.connected == Some(true)).filter_map(ViewerSource::wants).min()
+}
+
+/// What the viewers want now.
+struct Wants {
+    /// Every source to send to: its link is up.
+    outs: Vec<NativeVideoSource>,
+    /// The lowest bitrate target of those connected.
+    lowest: Option<i32>,
+    /// One asked for a keyframe; one did for the first time. The engine loses the first frame of
+    /// each link (it only starts its sender), so every new viewer asks.
+    keyframe: bool,
+    new_viewer: bool,
+}
+
+/// A short lock: a new viewer waits on it.
+fn take_requests(sources: &Mutex<Vec<ViewerSource>>) -> Wants {
+    let mut sources = sources.lock().unwrap();
+    let (mut keyframe, mut new_viewer) = (false, false);
+    for s in sources.iter_mut() {
+        if let Some(rate) = s.source.take_rate_control_request() {
+            // 0: that link paused; its last real target stays.
+            let rate = rate.target_bitrate_bps.min(i32::MAX as u64) as i32;
+            if rate > 0 {
+                s.target = Some(rate);
+            }
+        }
+        if s.source.take_keyframe_request() {
+            keyframe = true;
+            new_viewer |= !std::mem::replace(&mut s.asked, true);
+        }
+    }
+    let outs = sources.iter().filter(|s| s.connected.is_some()).map(|s| s.source.clone()).collect();
+    Wants { outs, lowest: lowest(&sources), keyframe, new_viewer }
+}
+
+/// Hands one encoded frame to every viewer's source; the engine packs and sends it.
+fn send_frame(outs: &[NativeVideoSource], codec: Codec, payload: &[u8], size: VideoResolution, is_key: bool, timestamp_us: i64) {
+    use libwebrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame};
+    let frame = EncodedVideoFrame {
+        codec: match codec {
+            Codec::H264 => EncodedVideoCodec::H264,
+            Codec::H265 => EncodedVideoCodec::H265,
+        },
+        payload,
+        timestamp_us,
+        frame_type: if is_key { EncodedFrameType::Key } else { EncodedFrameType::Delta },
+        resolution: size,
+        frame_metadata: None,
+    };
+    for out in outs {
+        out.capture_encoded_frame(&frame);
+    }
+}
+
+/// The streamer's side: one encoder and the captured sound, for all viewers. Dropping it stops
+/// all of it.
+pub struct Stream {
+    pub viewers: Viewers,
+    tasks: [tokio::task::JoinHandle<()>; 2],
 }
 
 impl Stream {
@@ -313,69 +495,24 @@ impl Stream {
         sound: Sound,
         events: async_channel::Sender<RoomEvent>,
     ) -> Stream {
-        use libwebrtc::audio_source::AudioSourceOptions;
-        // Voice-call processing off: it cuts and pumps music.
-        let options = AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false };
-        let source = NativeAudioSource::new(options, capture::AUDIO_RATE, capture::AUDIO_CHANNELS, 0);
-        let sound_track = factory.create_audio_track("sound", source.clone());
+        let (viewers, source) = Viewers::new(factory, codec, sound.max_bitrate());
         let (sink, samples) = async_channel::bounded(50);
         capture::set_audio_sink(Some(sink));
-        let sources = Arc::new(Mutex::new(Vec::new()));
-        let tasks = vec![
+        let tasks = [
             tokio::spawn(send_sound(source, samples)),
-            tokio::spawn(send_encoded(sources.clone(), frames, codec, events)),
+            tokio::spawn(send_encoded(viewers.sources.clone(), frames, codec, events)),
         ];
-        Stream {
-            factory: factory.clone(),
-            codec,
-            sound: sound.max_bitrate(),
-            sources,
-            sound_track,
-            links: HashMap::new(),
-            tasks,
-        }
-    }
-
-    /// A viewer asked for an offer: a new link for it (in place of its old one).
-    pub fn add_viewer(
-        &mut self,
-        peer: String,
-        id: u64,
-        outbox: Outbox,
-        report: mpsc::UnboundedSender<LinkEvent>,
-    ) -> Result<(), Error> {
-        self.remove_viewer(&peer);
-        let (pc, events) = new_pc(&self.factory)?;
-        let source = add_screen_track(&self.factory, &pc, self.codec)?;
-        add_sound_track(&self.factory, &pc, &self.sound_track)?;
-        self.sources.lock().unwrap().push(ViewerSource { peer: peer.clone(), source, target: None, connected: true });
-        capture::seen_by_viewers(true);
-        let link = start_link(pc, events, Role::Host, peer.clone(), id, self.sound, outbox, report);
-        self.links.insert(peer, link);
-        Ok(())
-    }
-
-    /// Closes a viewer's link. The encoder follows the others' targets from the next frame.
-    pub fn remove_viewer(&mut self, peer: &str) {
-        self.links.remove(peer);
-        let mut sources = self.sources.lock().unwrap();
-        sources.retain(|s| s.peer != peer);
-        capture::seen_by_viewers(!sources.is_empty());
-    }
-
-    pub fn set_connected(&self, peer: &str, connected: bool) {
-        if let Some(s) = self.sources.lock().unwrap().iter_mut().find(|s| s.peer == peer) {
-            s.connected = connected;
-        }
+        Stream { viewers, tasks }
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.links.clear();
         for task in &self.tasks {
             task.abort();
         }
+        // The encoder task may still be in its last pass: it must find nobody.
+        let _gone = std::mem::take(&mut *self.viewers.sources.lock().unwrap());
         capture::set_audio_sink(None);
         capture::seen_by_viewers(false);
     }
@@ -385,15 +522,20 @@ impl Drop for Stream {
 pub struct Watch {
     pub link: Link,
     factory: PeerConnectionFactory,
+    /// The streamer's channel for our limit, once the link is up.
+    limits: Arc<Mutex<Option<DataChannel>>>,
+    /// The limit the streamer knows on this link (0: none).
+    limit: i32,
 }
 
 impl Watch {
-    /// Asks `peer` (the streamer) for an offer on link `id`; the video goes to `video`, the
-    /// sound to the speakers.
+    /// Asks `peer` for an offer on link `id`; the video goes to `video`, the sound to the
+    /// speakers. `of`: the streamer (`peer`, or the one whose stream `peer` passes on).
     pub fn new(
         factory: &PeerConnectionFactory,
         peer: String,
         id: u64,
+        of: String,
         video: Video,
         outbox: Outbox,
         report: mpsc::UnboundedSender<LinkEvent>,
@@ -417,7 +559,158 @@ impl Watch {
                 })));
             }
         }
-        Ok(Watch { link: start_link(pc, events, Role::Viewer, peer, id, 0, outbox, report), factory: factory.clone() })
+        let limits = Arc::new(Mutex::new(None));
+        let arrived = limits.clone();
+        pc.on_data_channel(Some(Box::new(move |channel| *arrived.lock().unwrap() = Some(channel))));
+        let link = start_link(pc, events, Role::Viewer, peer, id, of, 0, outbox, report);
+        Ok(Watch { link, factory: factory.clone(), limits, limit: 0 })
+    }
+
+    /// Tells the streamer the lowest target of the people behind us (0: none), when it changed.
+    pub fn send_limit(&mut self, limit: i32) {
+        if limit == self.limit {
+            return;
+        }
+        // Not under the lock: sending waits for the engine's thread, which may wait for the lock.
+        let channel = self.limits.lock().unwrap().clone();
+        if let Some(channel) = channel
+            && channel.send(limit.to_string().as_bytes(), false).is_ok()
+        {
+            self.limit = limit;
+        }
+    }
+
+    /// The received sound, once the streamer's offer is in.
+    fn sound_track(&self) -> Option<RtcAudioTrack> {
+        self.link.pc.receivers().iter().find_map(|r| match r.track() {
+            Some(MediaStreamTrack::Audio(track)) => Some(track),
+            _ => None,
+        })
+    }
+}
+
+/// Somebody who wants to watch through us, and waits for our answer.
+struct Asking {
+    peer: String,
+    link: u64,
+    since: Instant,
+}
+
+/// Passes the stream we watch on to viewers of our own: the video as it came, the sound encoded
+/// again (the engine takes no ready-made sound). It outlives a replaced link to the streamer.
+/// Dropping it says `stop` to everyone who watches or waits.
+pub struct Forward {
+    pub viewers: Viewers,
+    asking: Vec<Asking>,
+    /// The viewers' sound, and the task that fills it from our link.
+    sound: NativeAudioSource,
+    sound_task: Option<tokio::task::JoinHandle<()>>,
+    outbox: Outbox,
+    report: mpsc::UnboundedSender<LinkEvent>,
+}
+
+impl Forward {
+    pub fn new(factory: &PeerConnectionFactory, codec: Codec, outbox: Outbox, report: mpsc::UnboundedSender<LinkEvent>) -> Forward {
+        let (viewers, sound) = Viewers::new(factory, codec, Sound::Best.max_bitrate());
+        crate::tap::set_pass_on(Some(pass_on(viewers.sources.clone(), codec)));
+        Forward { viewers, asking: Vec::new(), sound, sound_task: None, outbox, report }
+    }
+
+    /// Takes the sound from this link from now on.
+    pub fn listen(&mut self, watch: &Watch) {
+        let Some(track) = watch.sound_track() else { return };
+        let sound = self.sound.clone();
+        let task = tokio::spawn(async move {
+            // Pieces of 10 ms, the size the engine takes.
+            let mut pieces = NativeAudioStream::new(track, capture::AUDIO_RATE as i32, capture::AUDIO_CHANNELS as i32);
+            while let Some(piece) = pieces.next().await {
+                sound.capture_frame(&piece).await.ok();
+            }
+        });
+        if let Some(old) = self.sound_task.replace(task) {
+            old.abort();
+        }
+    }
+
+    /// Somebody wants to watch through us: nothing goes to them before `accept`.
+    pub fn ask(&mut self, peer: String, link: u64) {
+        self.viewers.remove(&peer);
+        self.asking.retain(|a| a.peer != peer);
+        self.asking.push(Asking { peer, link, since: Instant::now() });
+    }
+
+    pub fn accept(&mut self, peer: &str) {
+        let Some(at) = self.asking.iter().position(|a| a.peer == peer) else { return };
+        let Asking { peer, link, .. } = self.asking.remove(at);
+        if let Err(error) = self.viewers.add(peer.clone(), link, self.outbox.clone(), self.report.clone()) {
+            eprintln!("a viewer could not connect: {error}");
+            say_stop(&self.outbox, peer, link);
+        }
+    }
+
+    /// Our "No" or "Stop".
+    pub fn refuse(&mut self, peer: &str) {
+        if let Some(link) = self.link_of(peer) {
+            say_stop(&self.outbox, peer.to_string(), link);
+        }
+        self.gone(peer);
+    }
+
+    /// They left, or do not want it any more.
+    pub fn gone(&mut self, peer: &str) {
+        self.asking.retain(|a| a.peer != peer);
+        self.viewers.remove(peer);
+    }
+
+    /// The number of the link this person has, or asked for.
+    pub fn link_of(&self, peer: &str) -> Option<u64> {
+        let asked = self.asking.iter().find(|a| a.peer == peer).map(|a| a.link);
+        asked.or_else(|| self.viewers.links.get(peer).map(|l| l.id))
+    }
+
+    /// Who waits for our answer. The other side gave up on those older than ACCEPT_TIMEOUT.
+    pub fn asking(&mut self) -> Vec<String> {
+        self.asking.retain(|a| a.since.elapsed() < ACCEPT_TIMEOUT);
+        self.asking.iter().map(|a| a.peer.clone()).collect()
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        crate::tap::set_pass_on(None);
+        if let Some(task) = &self.sound_task {
+            task.abort();
+        }
+        let waiting = self.asking.iter().map(|a| (&a.peer, a.link));
+        for (peer, link) in waiting.chain(self.viewers.links.iter().map(|(peer, l)| (peer, l.id))) {
+            say_stop(&self.outbox, peer.clone(), link);
+        }
+    }
+}
+
+pub fn say_stop(outbox: &Outbox, to: String, link: u64) {
+    outbox.send((to, json!({ "type": "stop", "link": link }))).ok();
+}
+
+/// Hands each received frame to the viewers behind us (tap.rs calls it on the engine's thread).
+fn pass_on(sources: Arc<Mutex<Vec<ViewerSource>>>, codec: Codec) -> crate::tap::PassOn {
+    let mut hear_requests = Instant::now();
+    Box::new(move |payload, (width, height), is_key, render_time_ms| {
+        let wants = take_requests(&sources);
+        send_frame(&wants.outs, codec, payload, VideoResolution { width, height }, is_key, render_time_ms * 1000);
+        let ask = !is_key && wants.keyframe && Instant::now() >= hear_requests;
+        if is_key || ask {
+            hear_requests = Instant::now() + crate::own_encoder::KEYFRAME_TRAVEL;
+        }
+        ask
+    })
+}
+
+/// The Mute button: for the running watch, if any, and every later one.
+pub fn set_muted(muted: bool, watch: Option<&Watch>) {
+    *MUTED.lock().unwrap() = muted;
+    if let Some(watch) = watch {
+        apply_mute(&watch.link.pc);
     }
 }
 
@@ -429,10 +722,9 @@ impl Drop for Watch {
     }
 }
 
-/// Streamer: a link's screen track, fed by our encoder through its own pre-encoded source.
+/// A viewer link's screen track, fed with encoded frames through its own source.
 fn add_screen_track(factory: &PeerConnectionFactory, pc: &PeerConnection, codec: Codec) -> Result<NativeVideoSource, Error> {
-    let resolution = VideoResolution { width: capture::width(), height: capture::height() };
-    let source = NativeVideoSource::new_encoded(resolution);
+    let source = NativeVideoSource::new_encoded(VideoResolution { width: 0, height: 0 }); // each frame brings its own
     let track = factory.create_video_track("screen", source.clone());
     let transceiver = pc.add_transceiver(
         MediaStreamTrack::Video(track),
@@ -471,7 +763,7 @@ fn add_screen_track(factory: &PeerConnectionFactory, pc: &PeerConnection, codec:
     Ok(source)
 }
 
-/// Streamer: the stream's one sound track on a link, in the same stream as the screen
+/// The one sound track on a viewer's link, in the same stream as the screen
 /// ("screen"), so the viewer's engine plays them in sync.
 fn add_sound_track(factory: &PeerConnectionFactory, pc: &PeerConnection, track: &RtcAudioTrack) -> Result<(), Error> {
     let transceiver = pc.add_transceiver(
@@ -549,7 +841,6 @@ async fn send_encoded(
         eprintln!("{e}");
         events.try_send(RoomEvent::StreamStopped(e)).ok();
     };
-    use libwebrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame};
     let (mut width, mut height, mut fps) = (capture::width(), capture::height(), capture::fps());
     // The bitrate the encoder runs at (the lowest viewer target), kept for a new encoder.
     let mut target = START_BITRATE as i32;
@@ -568,13 +859,12 @@ async fn send_encoded(
     const STILL_REPEAT: Duration = Duration::from_millis(100);
     let mut still_since: Option<Instant> = None;
     let (mut tried, mut refreshed) = (false, false); // the sharp frame: made, and sent
-    // Keyframe requests before this time are about pictures from before the last keyframe, which
-    // is still on its way. A viewer that still needs one asks again.
-    const KEYFRAME_TRAVEL: Duration = Duration::from_millis(500);
-    let mut hear_requests = Instant::now();
     // At most `fps` frames a second (Windows may hand over pictures at the screen's rate).
     let mut next = Instant::now();
     loop {
+        // Before the wait for a picture: the Mac hands over none while nobody sees it. One
+        // statement, so under the lock: a stream that ends now has the last word (Drop).
+        capture::seen_by_viewers(!sources.lock().unwrap().is_empty());
         let wanted_fps = capture::fps();
         let frame_time = Duration::from_micros(1_000_000 / wanted_fps as u64);
         let tick = if tried { STILL_REPEAT } else { frame_time };
@@ -600,23 +890,7 @@ async fn send_encoded(
             (still_since, tried, refreshed) = (None, false, false);
         }
 
-        // Each viewer's requests, under a short lock (a new viewer's link waits on it).
-        let (outs, lowest, keyframe) = {
-            let mut sources = sources.lock().unwrap();
-            let mut keyframe = false;
-            for s in sources.iter_mut() {
-                if let Some(rate) = s.source.take_rate_control_request() {
-                    // 0: that link paused; its last real target stays.
-                    let rate = rate.target_bitrate_bps.min(i32::MAX as u64) as i32;
-                    if rate > 0 {
-                        s.target = Some(rate);
-                    }
-                }
-                keyframe |= s.source.take_keyframe_request();
-            }
-            let lowest = sources.iter().filter(|s| s.connected).filter_map(|s| s.target).min();
-            (sources.iter().map(|s| s.source.clone()).collect::<Vec<_>>(), lowest, keyframe)
-        };
+        let Wants { outs, lowest, keyframe, new_viewer } = take_requests(&sources);
         if outs.is_empty() {
             continue; // nobody watches
         }
@@ -627,11 +901,11 @@ async fn send_encoded(
             target = lowest;
             encoder.set_bitrate(target);
         }
-        if encoder.behind() {
-            hear_requests = Instant::now() + KEYFRAME_TRAVEL;
+        let behind = encoder.behind();
+        let keyframe = encoder.keyframe_due(keyframe, new_viewer);
+        if behind {
             continue; // the newest picture waits in `last`
         }
-        let keyframe = keyframe && Instant::now() >= hear_requests;
         let mut lossless = false;
         if repeat {
             let since = *still_since.get_or_insert_with(Instant::now);
@@ -669,23 +943,8 @@ async fn send_encoded(
             still.or_else(|| encoder.encode(&frame, keyframe))
         });
         let Some((payload, is_key)) = encoded else { continue };
-        if is_key {
-            hear_requests = Instant::now() + KEYFRAME_TRAVEL;
-        }
-        let encoded = EncodedVideoFrame {
-            codec: match codec {
-                Codec::H264 => EncodedVideoCodec::H264,
-                Codec::H265 => EncodedVideoCodec::H265,
-            },
-            payload: &payload,
-            timestamp_us: frame.captured_at.duration_since(started).as_micros() as i64,
-            frame_type: if is_key { EncodedFrameType::Key } else { EncodedFrameType::Delta },
-            resolution: VideoResolution { width, height },
-            frame_metadata: None,
-        };
-        for out in &outs {
-            out.capture_encoded_frame(&encoded);
-        }
+        let timestamp_us = frame.captured_at.duration_since(started).as_micros() as i64;
+        send_frame(&outs, codec, &payload, VideoResolution { width, height }, is_key, timestamp_us);
     }
 }
 
@@ -985,7 +1244,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        viewer.send(Cmd::Watch(Video::Receive(out)));
+        viewer.send(Cmd::Watch { video: Video::Receive(out), through: None });
         viewer
     }
 
@@ -995,6 +1254,315 @@ mod tests {
         let out = hifi_opus(sdp, 510_000);
         assert!(out.contains("a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=510000\r\n"), "{out}");
         assert!(out.contains("a=rtpmap:63 red/48000/2"));
+    }
+
+    /// A stream whose sound is a quiet tone (and no video).
+    fn tone_stream(factory: &PeerConnectionFactory) -> Stream {
+        let (_frames, frames) = async_channel::bounded(1);
+        let (events, _events) = async_channel::unbounded();
+        let mut stream = Stream::new(factory, frames, Codec::H264, Sound::Best, events);
+        let (tone, samples) = async_channel::bounded(50);
+        capture::set_audio_sink(None);
+        let source = NativeAudioSource::new(Default::default(), capture::AUDIO_RATE, capture::AUDIO_CHANNELS, 0);
+        stream.viewers.sound_track = factory.create_audio_track("tone", source.clone());
+        tokio::spawn(send_sound(source, samples));
+        tokio::spawn(async move {
+            for n in 0u32.. {
+                let piece = (0..960).map(|i| (((n * 480 + i / 2) as f32 * 0.0576).sin() * 200.0) as i16).collect();
+                if tone.send(piece).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        stream
+    }
+
+    /// Links a new watch to `viewers`, up to connected on both sides. Also returns the offer.
+    async fn link_up(factory: &PeerConnectionFactory, viewers: &mut Viewers, id: u64) -> (Watch, String) {
+        let (to_host, mut for_host) = mpsc::unbounded_channel::<(String, Value)>();
+        let (to_viewer, mut for_viewer) = mpsc::unbounded_channel::<(String, Value)>();
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let (host_report, _host_reports) = mpsc::unbounded_channel();
+        let (video, _video) = async_channel::bounded(1);
+        viewers.add("viewer".into(), id, to_viewer, host_report).unwrap();
+        let watch = Watch::new(factory, "host".into(), id, "host".into(), Video::Receive(video), to_host, report).unwrap();
+        let mut offer = String::new();
+        loop {
+            tokio::select! {
+                Some((_, json)) = for_host.recv() => viewers.links["viewer"].deliver(json),
+                Some((_, json)) = for_viewer.recv() => {
+                    if json["type"] == "offer" {
+                        offer = json["sdp"].as_str().unwrap().into();
+                    }
+                    watch.link.deliver(json);
+                }
+                Some(event) = reports.recv() => match event {
+                    LinkEvent::Connected(..) => {
+                        viewers.set_connected("viewer", true);
+                        return (watch, offer);
+                    }
+                    LinkEvent::Closed(.., why) => panic!("{why}"),
+                    LinkEvent::Interrupted(..) => {}
+                },
+            }
+        }
+    }
+
+    /// How loud one second of a link is, once it is connected.
+    async fn loudness(watch: &Watch) -> f64 {
+        let energy = async || {
+            let stats = watch.link.pc.get_stats().await.unwrap();
+            stats.iter().find_map(|s| match s {
+                RtcStats::InboundRtp(i) if i.stream.kind == "audio" => Some((i.inbound.total_audio_energy, i.inbound.bytes_received)),
+                _ => None,
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await; // what was on its way
+        let before = energy().await.expect("no sound link");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = energy().await.unwrap();
+        assert!(after.1 > before.1, "no sound data arrives");
+        after.0 - before.0
+    }
+
+    /// Mute: a quiet tone arrives, is silent while muted (also on a new link), and comes back.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "plays a quiet tone on the speakers"]
+    async fn mute_silences_the_stream() {
+        let factory = PeerConnectionFactory::default();
+        let mut stream = tone_stream(&factory);
+        let mut results = Vec::new();
+        for (id, muted_first) in [(1, false), (2, true)] {
+            set_muted(muted_first, None);
+            let (watch, _) = link_up(&factory, &mut stream.viewers, id).await;
+            for muted in [muted_first, !muted_first, muted_first] {
+                set_muted(muted, Some(&watch));
+                results.push((muted, loudness(&watch).await));
+            }
+        }
+        set_muted(false, None);
+        println!("(muted, loudness): {results:?}");
+        assert!(results.iter().all(|&(muted, loud)| if muted { loud == 0.0 } else { loud > 0.0 }), "{results:?}");
+    }
+
+    /// A -> B -> C, the sound: C hears the tone as loud as it was sent, also while B is muted, and
+    /// again after B's link to A is replaced. B's limit reaches A.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "plays a quiet tone on the speakers"]
+    async fn sound_and_limit_pass_through() {
+        let factory = PeerConnectionFactory::default();
+        let mut stream = tone_stream(&factory);
+        let (outbox, _out) = mpsc::unbounded_channel();
+        let (report, _reports) = mpsc::unbounded_channel();
+        let (mut ben, offer) = link_up(&factory, &mut stream.viewers, 1).await;
+        assert!(offered_codec(&offer) == Some(Codec::H264), "{offer}");
+        let direct = loudness(&ben).await;
+        let mut forward = Forward::new(&factory, Codec::H264, outbox, report);
+        forward.listen(&ben);
+        let (cara, _) = link_up(&factory, &mut forward.viewers, 1).await;
+        let passed = loudness(&cara).await;
+        set_muted(true, Some(&ben));
+        let muted = (loudness(&ben).await, loudness(&cara).await);
+        set_muted(false, None);
+        drop(ben);
+        (ben, _) = link_up(&factory, &mut stream.viewers, 2).await;
+        forward.listen(&ben);
+        let replaced = loudness(&cara).await;
+        println!("loudness: straight {direct:e}, passed on {passed:e}, B muted {muted:?}, link replaced {replaced:e}");
+        assert!([passed, muted.1, replaced].iter().all(|l| (0.5..2.0).contains(&(l / direct))) && muted.0 == 0.0);
+
+        // No video here, so no target of the engine's own: only the limit counts.
+        for (limit, heard) in [(9_000_000, Some(9_000_000)), (1, Some(MIN_BITRATE as i32 / 2)), (0, None)] {
+            ben.send_limit(limit);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(stream.viewers.lowest(), heard);
+        }
+    }
+
+    #[test]
+    fn limits_and_offers_are_read_with_care() {
+        assert_eq!(read_limit(b"9000000"), Some(9_000_000));
+        assert_eq!([read_limit(b"0"), read_limit(b"4294967295")], [Some(0), Some(MAX_BITRATE as u32)]);
+        assert!([&b"-5"[..], b"", b"\xff", b"99999999999"].iter().all(|bad| read_limit(bad).is_none()));
+        let offer = "m=video 9\r\na=rtpmap:96 H265/90000\r\n";
+        assert!(offered_codec(offer).is_none(), "an older streamer does not hear limits");
+        assert!(offered_codec(&format!("{offer}m=application 9\r\n")) == Some(Codec::H265));
+    }
+
+    /// A -> B -> C, the video, over the real server. A and B are here; C is a second process
+    /// (tap.rs serves one viewer per process), which prints the time of each picture.
+    #[test]
+    #[ignore = "needs the signalling server on port 3999"]
+    fn passes_4k_on() {
+        // 20 rows of noise are an easy picture. 200 are harder than any real screen: about 90 kB a
+        // frame at the least, so not all 60 a second fit, and A is always behind.
+        for (codec, room, noise) in [(Codec::H265, "PASSON", 20), (Codec::H264, "PASSOH", 20), (Codec::H265, "PASSBUSY", 200)] {
+            passes_on(codec, room, noise);
+        }
+    }
+
+    fn unix_ms() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+
+    fn passes_on(codec: Codec, room: &str, band: usize) {
+        let busy = band > 100;
+        let (longest_pause, a_second) = if busy { (600, 10) } else { (300, 40) };
+        let (frames_tx, frames_rx) = async_channel::bounded(1);
+        let (width, height) = (capture::width(), capture::height());
+        let _anna = stream(room, frames_rx, codec);
+        std::thread::spawn(move || {
+            let pool = apple_cf::cv::CVPixelBufferPool::create(width as usize, height as usize, u32::from_be_bytes(*b"420f"), 0).unwrap();
+            // A band of noise that moves.
+            let mut random = 1u32;
+            let noise: Vec<u8> = std::iter::repeat_with(|| {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (random >> 24) as u8
+            })
+            .take(8 << 20)
+            .collect();
+            let mut next = Instant::now();
+            for n in 0usize.. {
+                let pixels = pool.create_pixel_buffer().unwrap();
+                {
+                    let mut plane = pixels.lock_read_write().unwrap();
+                    let row = plane.bytes_per_row_of_plane(0);
+                    let at = n * 8 % (height as usize - band) * row;
+                    let luma = plane.base_address_of_plane_mut(0).unwrap();
+                    // SAFETY: the whole plane, then `band` rows from row `at / row` inside it.
+                    unsafe { std::ptr::write_bytes(luma, 60, height as usize * row) }; // a used buffer has an old band
+                    unsafe { std::ptr::copy_nonoverlapping(noise[n * 4099 % (noise.len() - band * row)..].as_ptr(), luma.add(at), band * row) };
+                }
+                if frames_tx.force_send(Frame { pixels, captured_at: Instant::now() }).is_err() {
+                    break;
+                }
+                next += Duration::from_micros(16_667);
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        });
+
+        let (ben, events) = open("ben", room);
+        let (pictures, bens) = async_channel::unbounded();
+        let wait = |what: &str, wanted: &mut dyn FnMut(&RoomEvent) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "{codec}: no {what}");
+                match events.try_recv() {
+                    Ok(event) if wanted(&event) => break,
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        };
+        wait("stream", &mut |e| matches!(e, RoomEvent::Users { users, .. } if users.iter().any(|u| u.state.streaming)));
+        ben.send(Cmd::Watch { video: Video::Receive(pictures), through: None });
+        wait("link", &mut |e| matches!(e, RoomEvent::Link(crate::room::LinkState::Connected)));
+        let linked = Instant::now();
+        while bens.try_recv().is_err() {
+            assert!(linked.elapsed() < Duration::from_secs(3), "{codec}: B got no picture");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("{codec}: B's first picture {:?} after the link", linked.elapsed());
+
+        let cara = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lk::tests::cara", "--ignored", "--nocapture"])
+            .env("CARA_ROOM", room)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut who = String::new();
+        wait("request", &mut |e| match e {
+            RoomEvent::Forwarding { asking, .. } => asking.first().inspect(|id| who = id.to_string()).is_some(),
+            _ => false,
+        });
+        std::thread::sleep(Duration::from_secs(1)); // nothing goes to C before the yes
+        // Ben's pictures: the longest pause while C joins.
+        while bens.try_recv().is_ok() {}
+        let ben_pauses = std::thread::spawn(move || {
+            let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+            let end = Instant::now() + Duration::from_millis(2500);
+            while Instant::now() < end {
+                if bens.try_recv().is_ok() {
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            longest.max(last.elapsed())
+        });
+        let accepted = unix_ms();
+        ben.send(Cmd::Accept(who));
+        let ben_pause = ben_pauses.join().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let broken = unix_ms();
+        ben.send(Cmd::BreakLink);
+        std::thread::sleep(Duration::from_secs(3));
+        let left = unix_ms();
+        ben.send(Cmd::StopWatch);
+        std::thread::sleep(Duration::from_secs(3));
+        let end = unix_ms();
+
+        let out = String::from_utf8(cara.wait_with_output().unwrap().stdout).unwrap();
+        let shown: Vec<u64> = out.lines().filter_map(|l| l.strip_prefix("picture ")?.parse().ok()).collect();
+        let first = *shown.first().unwrap_or_else(|| panic!("{codec}: C got no picture\n{out}"));
+        let within = |from: u64, to: u64| shown.iter().filter(|t| (from..to).contains(*t)).count();
+        let pause = |from: u64, to: u64| shown.windows(2).filter(|w| w[1] > from && w[0] < to).map(|w| w[1] - w[0]).max().unwrap_or(u64::MAX);
+        println!(
+            "{codec}, {band} rows of noise: C's first picture {} ms after the yes; {} pictures through B, longest pause {} ms; B paused {ben_pause:?}; C paused {} ms when B's link broke, {} ms when B left; {} pictures then from A, longest pause {} ms; {:#?}",
+            first as i64 - accepted as i64,
+            within(accepted, left),
+            pause(accepted + 1500, broken),
+            pause(broken, left),
+            pause(left, end),
+            within(left + 1500, end),
+            pause(left + 1500, end),
+            out.lines().filter(|l| l.starts_with("event")).collect::<Vec<_>>(),
+        );
+        assert!((accepted..accepted + 2000).contains(&first), "{codec}: the first picture came at the wrong time");
+        assert!(ben_pause < Duration::from_millis(longest_pause), "{codec}: B's picture stopped when C joined");
+        assert!(within(broken - 1000, broken) > a_second, "{codec}: too few pictures through B");
+        assert!(within(left - 1000, left) > a_second, "{codec}: C lost the picture when B's link broke");
+        assert!(within(end - 1000, end) > a_second, "{codec}: C did not go on from A");
+        assert!(out.contains("event straight"), "{codec}: C never went to A");
+    }
+
+    /// The C of `passes_4k_on`, in a process of its own.
+    #[test]
+    #[ignore = "started by passes_4k_on"]
+    fn cara() {
+        let Ok(room) = std::env::var("CARA_ROOM") else { return };
+        let (cara, events) = open("cara", &room);
+        let (pictures, shown) = async_channel::unbounded::<Frame>();
+        let mut pictures = Some(pictures);
+        metrics::PANEL.store(true, Relaxed);
+        let mut rows = Vec::new();
+        let end = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < end {
+            match events.try_recv() {
+                Ok(RoomEvent::Users { users, .. }) => {
+                    if let Some(ben) = users.iter().find(|u| u.state.watching && u.name == "ben")
+                        && let Some(pictures) = pictures.take()
+                    {
+                        cara.send(Cmd::Watch { video: Video::Receive(pictures), through: Some(ben.id.clone()) });
+                    }
+                }
+                Ok(RoomEvent::Source(source)) => println!("event {}", if source.is_some() { "through" } else { "straight" }),
+                Ok(RoomEvent::Toast(text)) => println!("event toast {text}"),
+                Ok(RoomEvent::WatchEnded { text, .. }) => println!("event ended {text}"),
+                _ => {}
+            }
+            let now: Vec<_> = metrics::webrtc().into_iter().filter(|(name, _)| ["from", "received bitrate", "jitter buffer", "round trip"].contains(name)).collect();
+            if now != rows {
+                println!("event {now:?}");
+                rows = now;
+            }
+            while let Ok(frame) = shown.try_recv() {
+                assert_eq!((frame.pixels.width() as u32, frame.pixels.height() as u32), (capture::width(), capture::height()));
+                println!("picture {}", unix_ms());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The streamer sends made-up 4K frames at 60 fps through the engine to two viewers at
@@ -1138,6 +1706,7 @@ mod tests {
     #[test]
     #[ignore = "captures the real screen; needs the signalling server on port 3999"]
     fn size_change_while_streaming() {
+        capture::seen_in_preview(false); // as in the app: only a viewer wakes the capture
         let (raw_tx, raw_rx) = async_channel::bounded(1);
         let mut capture = Some(crate::capture::Capture::start(raw_tx.clone()).expect("capture"));
         let _host = stream("RESIZE", raw_rx, Codec::H265);

@@ -91,7 +91,7 @@ async fn session(mut ws: WebSocket) {
 fn handle(conn: u64, tx: &Tx, me: &mut Option<(String, String)>, msg: ClientMsg) {
     let (room, id) = match msg {
         ClientMsg::Join { id, room, name, password, resume, state } => {
-            return join(conn, tx, me, id, room, name, password, resume.then_some(state));
+            return join(conn, tx, me, id, room, name, password, resume.then(|| state.checked()));
         }
         _ => match me.clone() {
             Some(me) => me,
@@ -110,7 +110,7 @@ fn handle(conn: u64, tx: &Tx, me: &mut Option<(String, String)>, msg: ClientMsg)
     }
     match msg {
         ClientMsg::State(s) => {
-            p.state = s;
+            p.state = s.checked();
             broadcast_users(r);
         }
         ClientMsg::Signal { to, data } => {
@@ -167,6 +167,7 @@ fn join(
         }
         return send(tx, &ServerMsg::Error(e));
     }
+    let quiet = resume.is_some();
     let peer = Peer { name: name.clone(), state: resume.unwrap_or_default(), conn, tx: tx.clone() };
     if let Some(old) = r.peers.insert(id.clone(), peer)
         && old.conn != conn
@@ -176,7 +177,7 @@ fn join(
     let has_password = !r.password.is_empty();
     send(tx, &ServerMsg::Joined { room: room.clone(), has_password });
     // A resume (reconnect, or back after a restart) is quiet.
-    if resume.is_none() && !known {
+    if !quiet && !known {
         broadcast(r, Some(&id), &ServerMsg::PeerJoined { id: id.clone(), name });
     }
     broadcast_users(r);
@@ -216,7 +217,7 @@ fn broadcast(r: &Room, skip: Option<&str>, m: &ServerMsg) {
 
 fn broadcast_users(r: &Room) {
     let mut users: Vec<User> =
-        r.peers.iter().map(|(id, p)| User { id: id.clone(), name: p.name.clone(), state: p.state }).collect();
+        r.peers.iter().map(|(id, p)| User { id: id.clone(), name: p.name.clone(), state: p.state.clone() }).collect();
     users.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
     broadcast(r, None, &ServerMsg::Users { users });
 }

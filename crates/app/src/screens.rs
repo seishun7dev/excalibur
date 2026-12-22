@@ -9,18 +9,19 @@ use gpui::{
 };
 
 use crate::model::{CODECS, FPS, QUALITIES, SOUNDS, audios};
+use crate::reactions::EMOJI;
 use crate::room::LinkState;
 use crate::textfield::TextField;
 use crate::update::Step;
-use crate::widgets::{danger_button, picker, primary_button, secondary_button, section_title, small_button, switch, text_button};
-use crate::{Knock, Root, capture, chat, metrics, sketch, theme};
+use crate::widgets::{danger_button, picker, primary_button, section_title, sign_button, small_button, switch, text_button};
+use crate::{Knock, Root, capture, chat, metrics, people, sketch, theme};
 
 fn color(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
 /// Soft light of one color around an element.
-fn light(hex: u32, blur: f32) -> Vec<BoxShadow> {
+pub fn light(hex: u32, blur: f32) -> Vec<BoxShadow> {
     vec![BoxShadow { color: rgba(hex).into(), offset: point(px(0.), px(0.)), blur_radius: px(blur), spread_radius: px(0.), inset: false }]
 }
 
@@ -212,7 +213,7 @@ fn update_button(root: &Root, cx: &mut Context<Root>) -> Option<Stateful<Div>> {
         .font_family(theme::FONT_UI)
         .text_size(px(theme::SIZE_SMALL))
         .text_color(rgb(theme::VOICE))
-        .child(sketch::download((theme::VOICE << 8) | 0xff))
+        .child(sketch::download())
         .child(label);
     Some(if *step == Step::Loading {
         button
@@ -224,7 +225,7 @@ fn update_button(root: &Root, cx: &mut Context<Root>) -> Option<Stateful<Div>> {
 /// The room, as in the web page.
 pub fn room(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
     let video = video_area(root, cx);
-    // Full screen: the video alone. Esc or the green window button leaves it.
+    // The video's full screen: the video alone. Esc or the green window button leaves it.
     if root.full_screen {
         return div().id("screen-room").size_full().bg(rgb(theme::BG_VIDEO)).child(video);
     }
@@ -255,6 +256,9 @@ pub fn room(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
         .child(div().id("main-row").flex_1().min_h_0().flex().child(root.left_rail.clone().cached(rail)).child(main));
     if root.settings_open {
         page = page.child(settings(root, cx));
+    }
+    if root.changes_open {
+        page = page.child(changes(cx));
     }
     if let Some(open) = &root.share_picker {
         page = page.child(open.render(root, cx));
@@ -296,7 +300,7 @@ fn top_bar(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                         .text_color(color(theme::ACCENT))
                         .child(div().size(px(6.)).rounded_full().bg(rgb(theme::ACCENT)))
                         .child(div().font_family(theme::FONT_MONO).child(root.saved.room.clone()))
-                        .when(root.has_password, |chip| chip.child("🔒"))
+                        .when(root.has_password, |chip| chip.child(sketch::lock()))
                         .child(div().text_color(color(theme::TEXT_ON_AMBER)).child(format!("{here} here"))),
                 ),
         )
@@ -305,15 +309,20 @@ fn top_bar(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                 .flex()
                 .items_center()
                 .gap_3()
+                .when(root.streaming(), |d| {
+                    d.child(
+                        div()
+                            .font_family(theme::FONT_MONO)
+                            .text_size(px(theme::SIZE_CAPTION))
+                            .text_color(color(theme::TEXT_DIM))
+                            .child(format!("{} · {}", s.quality, s.fps)),
+                    )
+                })
                 .child(
-                    div()
-                        .font_family(theme::FONT_MONO)
-                        .text_size(px(theme::SIZE_CAPTION))
-                        .text_color(color(theme::TEXT_DIM))
-                        .child(format!("{} · {}", s.quality, s.fps)),
-                )
-                .child(
-                    div().flex().items_center().gap_2().children(update_button(root, cx)).child(small_button("settings-button", "⚙").on_click(cx.listener(|this, _, _, cx| {
+                    div().flex().items_center().gap_2().children(update_button(root, cx)).child(sign_button("changes-button", sketch::list()).on_click(cx.listener(|this, _, _, cx| {
+                        this.changes_open = true;
+                        cx.notify();
+                    }))).child(sign_button("settings-button", sketch::gear()).on_click(cx.listener(|this, _, _, cx| {
                         this.settings_open = !this.settings_open;
                         cx.notify();
                     }))),
@@ -322,69 +331,6 @@ fn top_bar(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
 }
 
 pub fn left_rail(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
-    let watching = root.users.iter().filter(|u| u.state.watching).count();
-    let people = root.users.iter().map(|user| {
-        let you = user.id == root.me;
-        let state = if user.state.streaming {
-            "streaming"
-        } else if user.state.watching {
-            "watching"
-        } else {
-            "in room"
-        };
-        let initial = user.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(30.))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .rounded_full()
-                    .bg(rgba(if user.state.streaming { theme::DANGER_SUB } else { theme::ACCENT_SUB }))
-                    .text_color(color(if user.state.streaming { theme::DANGER } else { theme::ACCENT }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(initial),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(div().truncate().child(user.name.clone()))
-                            .when(you, |d| d.child(div().text_color(color(theme::TEXT_MUTE)).child("(you)")))
-                            .when(user.state.streaming && watching > 0, |d| {
-                                d.child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(rgba(theme::DANGER_SUB))
-                                        .text_size(px(theme::SIZE_TINY))
-                                        .text_color(color(theme::DANGER))
-                                        .child(format!("{watching} watching")),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::SIZE_CAPTION))
-                            .text_color(color(if user.state.streaming || user.state.watching { theme::VOICE } else { theme::TEXT_MUTE }))
-                            .child(state),
-                    ),
-            )
-    });
-
     let copy_row = |id: &'static str, label: &'static str, value: String, shown: String| {
         div()
             .id(id)
@@ -409,6 +355,8 @@ pub fn left_rail(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
             .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone())))
     };
     let password = root.saved.password.clone();
+    let alone = root.users.len() < 2;
+    let open = alone || root.invite_open;
     let tell = div()
         .flex()
         .flex_col()
@@ -418,10 +366,31 @@ pub fn left_rail(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
         .border_1()
         .border_color(rgba(theme::ACCENT_RING))
         .bg(rgba(theme::ACCENT_SUB))
-        .child(div().text_size(px(theme::SIZE_TINY)).font_weight(FontWeight::SEMIBOLD).text_color(color(theme::ACCENT)).child("TELL A FRIEND"))
-        .child(div().text_size(px(theme::SIZE_SMALL)).text_color(color(theme::TEXT_ON_AMBER)).child("Say this out loud. They type it on their computer:"))
-        .child(copy_row("copy-room", "ROOM", root.saved.room.clone(), root.saved.room.clone()))
-        .when(root.has_password, |d| {
+        .child(
+            div()
+                .id("invite")
+                .m(px(-12.)) // the whole line can be clicked, up to the card's edge
+                .p_3()
+                .text_size(px(theme::SIZE_TINY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(theme::ACCENT))
+                .child(match () {
+                    _ if alone => "TELL A FRIEND",
+                    _ if open => "TELL A FRIEND  −",
+                    _ => "TELL A FRIEND  +",
+                })
+                .when(!alone, |d| {
+                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                        this.invite_open = !this.invite_open;
+                        cx.notify();
+                    }))
+                }),
+        )
+        .when(open, |d| {
+            d.child(div().text_size(px(theme::SIZE_SMALL)).text_color(color(theme::TEXT_ON_AMBER)).child("Say this out loud. They type it on their computer:"))
+                .child(copy_row("copy-room", "ROOM", root.saved.room.clone(), root.saved.room.clone()))
+        })
+        .when(open && root.has_password, |d| {
             let shown = if root.show_password { password.clone() } else { "••••••••".into() };
             d.child(copy_row("copy-password", "PASSWORD", password.clone(), shown)).child(
                 text_button("reveal-password", if root.show_password { "Hide password" } else { "Show password" })
@@ -434,15 +403,21 @@ pub fn left_rail(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
             )
         });
 
-    let status = if root.server_away() {
-        if root.retried.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) { "Trying…" } else { "Server away" }.to_string()
-    } else if root.streaming() {
-        "Streaming".into()
-    } else if root.watching {
-        "Watching".into()
-    } else {
-        format!("Connected to {}", root.saved.room)
-    };
+    // Only news: the rest shows in the list and on the video.
+    let away = root.server_away().then(|| {
+        let status = if root.retried.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) { "Trying…" } else { "Server away" };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgba(theme::HOVER))
+            .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(theme::ACCENT)))
+            .child(div().flex_1().min_w_0().text_size(px(theme::SIZE_SMALL)).text_color(color(theme::TEXT_DIM)).child(status))
+            .child(text_button("reconnect", "Retry").on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))))
+    });
 
     div()
         .id("left-rail")
@@ -455,21 +430,9 @@ pub fn left_rail(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
         .border_color(rgba(theme::BORDER))
         .bg(rgb(theme::SURFACE))
         .child(section_title("IN THE ROOM"))
-        .child(div().id("people").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1().children(people))
+        .child(people::list(root, cx).flex_1().min_h_0())
         .child(tell)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(rgba(theme::HOVER))
-                .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(if root.server_away() { theme::ACCENT } else { theme::VOICE })))
-                .child(div().flex_1().min_w_0().text_size(px(theme::SIZE_SMALL)).text_color(color(theme::TEXT_DIM)).child(status))
-                .when(root.server_away(), |d| d.child(text_button("reconnect", "Retry").on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))))),
-        )
+        .children(away)
 }
 
 /// Short messages and the error box, at the top of the video: also seen in full screen.
@@ -515,6 +478,28 @@ fn messages(root: &Root, cx: &mut Context<Root>) -> Div {
         .children(error.map(|error| error.max_w(px(440.))))
 }
 
+/// The emoji buttons, while there is a stream.
+fn reaction_buttons(root: &Root, cx: &mut Context<Root>) -> Option<Div> {
+    let stream = root.streaming() || root.streamer().is_some();
+    stream.then(|| {
+        div().flex().flex_none().children(EMOJI.map(|emoji| {
+            div()
+                .id(emoji)
+                .w(px(28.))
+                .h(px(32.))
+                .flex()
+                .justify_center()
+                .items_center()
+                .cursor_pointer()
+                .child(emoji)
+                .rounded_md()
+                .text_size(px(theme::SIZE_LARGE))
+                .hover(|s| s.bg(rgba(theme::BORDER)))
+                .on_click(cx.listener(move |this, _, _, cx| this.react(emoji, cx)))
+        }))
+    })
+}
+
 /// The video box: our preview or the watched stream, or a line that says what to press. Only the buttons start and stop.
 fn video_area(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
     #[allow(unused_mut)] // set again on the Mac
@@ -537,6 +522,7 @@ fn video_area(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
             .into_any_element()
     };
     let streamer = root.streamer().map_or("the streamer", |u| &u.name);
+    let source = root.source.as_ref().and_then(|id| root.users.iter().find(|u| u.id == *id)).map_or(streamer, |u| &u.name);
     // Over the watched video: what we wait for.
     let mut waiting = None;
     let content = if streaming && root.live_since.is_none() {
@@ -552,7 +538,8 @@ fn video_area(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
         if root.watching {
             waiting = match root.link {
                 LinkState::Interrupted => Some("Connection interrupted. Trying to get it back…".into()),
-                LinkState::Connecting => Some(format!("Connecting to {streamer}…")),
+                LinkState::Asking => Some(format!("Waiting for {source} to accept…")),
+                LinkState::Connecting => Some(format!("Connecting to {source}…")),
                 LinkState::Connected if !root.has_picture(cx) => Some("Waiting for the first picture…".to_string()),
                 LinkState::Connected => None,
             };
@@ -593,6 +580,7 @@ fn video_area(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
         })
         .child(content)
         .children(waiting)
+        .child(root.reactions.clone())
         .children(live.filter(|_| root.show_controls()).map(|time| {
             div()
                 .absolute()
@@ -622,7 +610,13 @@ fn video_area(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                 small_button("full-screen", if root.full_screen { "Exit full screen (Esc)" } else { "Full screen" })
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_full_screen(window, cx)))
             });
-            let on_video = |button| div().rounded_md().bg(rgba(0x00000099)).child(button);
+            let mute = root.watching.then(|| {
+                small_button("mute", if root.muted { "Unmute" } else { "Mute" }).on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
+            });
+            // In the window they are in the action bar.
+            let reactions = root.full_screen.then(|| reaction_buttons(root, cx)).flatten();
+            let on_video = |button: AnyElement| div().rounded_md().bg(rgba(0x00000099)).child(button);
+            let buttons = [reactions.map(Div::into_any_element), preview.map(Stateful::into_any_element), mute.map(Stateful::into_any_element), full_screen.map(Stateful::into_any_element)];
             d.child(
                 div()
                     .absolute()
@@ -630,8 +624,7 @@ fn video_area(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                     .right(px(12.))
                     .flex()
                     .gap_2()
-                    .children(preview.map(on_video))
-                    .children(full_screen.map(on_video)),
+                    .children(buttons.into_iter().flatten().map(on_video)),
             )
         })
         .child(messages(root, cx))
@@ -750,7 +743,7 @@ fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
     } else if root.streamer().is_some() {
         primary_button("watch", "Watch stream", !away)
             .w(px(180.))
-            .when(!away, |b| b.on_click(cx.listener(|this, _, window, cx| this.start_watch(window, cx))))
+            .when(!away, |b| b.on_click(cx.listener(|this, _, window, cx| this.start_watch(None, window, cx))))
             .into_any_element()
     } else {
         // While the server is away nobody could reach a new stream.
@@ -769,6 +762,7 @@ fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
             d.child(small_button("change-source", "Change source").on_click(cx.listener(|this, _, _, cx| this.open_share_picker(cx))))
         })
         .child(div().flex_1())
+        .children(reaction_buttons(root, cx))
         .when(!root.chat_open, |d| {
             d.child(
                 small_button("chat-open", "Chat")
@@ -777,40 +771,16 @@ fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_chat(cx))),
             )
         })
-        .child(secondary_button("leave", "Leave room", true).w(px(130.)).on_click(cx.listener(|this, _, _, cx| this.leave_room(cx))))
+        .child(small_button("leave", "Leave room").on_click(cx.listener(|this, _, _, cx| this.leave_room(cx))))
 }
 
-/// The gear's modal. A click outside, × or Esc closes it. Nothing here starts a stream.
+/// The gear's modal. Nothing here starts a stream.
 fn settings(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
     let s = root.settings;
-    let close = |this: &mut Root, _: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut Context<Root>| {
-        this.settings_open = false;
-        cx.notify();
-    };
     let content = div()
-        .id("settings")
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_6()
         .flex()
         .flex_col()
         .gap_3()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .child(div().font_family(theme::FONT_BRAND).text_size(px(theme::SIZE_BRAND)).child("Settings"))
-                        .child(sketch::underline(74., theme::SKETCH_AMBER)),
-                )
-                .child(
-                    text_button("settings-close", "×")
-                        .text_size(px(theme::SIZE_LARGE))
-                        .on_click(cx.listener(close)),
-                ),
-        )
         .child(section_title("STREAM"))
         .child(picker(
             "audio",
@@ -890,6 +860,34 @@ fn settings(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                     .child(small_button("stats", if root.show_stats { "Hide stats" } else { "Show stats" }).on_click(cx.listener(|this, _, _, cx| this.toggle_stats(cx)))),
             )
         });
+    modal("Settings", 74., content, cx)
+}
+
+/// What is new in each version, from CHANGELOG.md.
+fn changes(cx: &mut Context<Root>) -> Stateful<Div> {
+    let lines = include_str!("../../../CHANGELOG.md").lines().filter_map(|line| {
+        let version = line.strip_prefix("## ").map(|version| section_title(version).pt_2());
+        version.or_else(|| Some(div().flex().gap_2().child("•").child(div().flex_1().min_w_0().child(line.strip_prefix("- ")?))))
+    });
+    modal("What's new", 94., div().flex().flex_col().gap_1().children(lines), cx)
+}
+
+/// A window over the room. A click outside, × or Esc closes it.
+fn modal(title: &'static str, title_width: f32, content: Div, cx: &mut Context<Root>) -> Stateful<Div> {
+    let close = |this: &mut Root, _: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut Context<Root>| {
+        (this.settings_open, this.changes_open) = (false, false);
+        cx.notify();
+    };
+    let head = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .child(div().font_family(theme::FONT_BRAND).text_size(px(theme::SIZE_BRAND)).child(title))
+                .child(sketch::underline(title_width, theme::SKETCH_AMBER)),
+        )
+        .child(text_button("modal-close", "×").text_size(px(theme::SIZE_LARGE)).on_click(cx.listener(close)));
     // The pencil frame stays in place while the content scrolls.
     let panel = div()
         .occlude() // a click inside does not reach the backdrop
@@ -901,10 +899,10 @@ fn settings(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
         .rounded_xl()
         .bg(rgb(theme::SURFACE))
         .shadow_lg()
-        .child(content)
+        .child(div().id(title).min_h_0().overflow_y_scroll().p_6().flex().flex_col().gap_3().child(head).child(content))
         .child(sketch::outline("settings", theme::SKETCH));
     div()
-        .id("settings-backdrop")
+        .id("modal-backdrop")
         .absolute()
         .inset_0()
         .occlude()
