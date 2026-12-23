@@ -17,3 +17,5 @@ gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 # LiveKit's WebRTC glue with one addition: received H.264 frames can go to our own Rust
 # decoder (Windows has no H.264 decoder in the engine). Marked "streamer:" in the C++.
 webrtc-sys = { path = "vendor/webrtc-sys" }
+# Its Rust side, with one call more: how loud a received track plays.
+libwebrtc = { path = "vendor/libwebrtc" }

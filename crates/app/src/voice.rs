@@ -12,8 +12,8 @@
 // Our patch in vendor/webrtc-sys (adm_proxy.cpp) calls `streamer_mic` and `streamer_played` below
 // on the engines' sound threads, each with 10 ms of sound.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,15 +30,19 @@ use protocol::User;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::capture;
+use crate::{capture, devices};
 use crate::lk::{self, Error, Event, Outbox};
 
 /// The rate of all sound here, and the samples of one 10 ms piece (one channel).
 const RATE: u32 = 48_000;
 const PIECE: usize = RATE as usize / 100;
 
-/// What Opus sends each friend, in bit/s. RED sends each piece twice.
+/// What Opus sends each friend, in bit/s: usual, and with Studio voice. RED sends each piece twice.
 const BITRATE: u32 = 64_000;
+const STUDIO_BITRATE: u32 = 192_000;
+/// Studio voice is on: STUDIO_BITRATE, and no noise filter (it takes a little of the voice too).
+/// The echo still goes out, so it also works with speakers.
+static STUDIO: AtomicBool = AtomicBool::new(false);
 /// How long a link may take to connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// A friend we have no link to is called at most this often.
@@ -148,8 +152,8 @@ struct Filter {
 unsafe impl Send for Filter {}
 
 impl Filter {
-    fn new() -> Filter {
-        Filter { engine: AudioProcessingModule::new(true, true, true, true), waiting: Queue::default() }
+    fn new(studio: bool) -> Filter {
+        Filter { engine: AudioProcessingModule::new(true, true, true, !studio), waiting: Queue::default() }
     }
 
     /// One piece from the microphone and what the speakers play. Returns the piece to send.
@@ -213,8 +217,8 @@ impl Mic {
 /// While we are in voice. The microphone's thread takes MIC, then SPEAKERS; nobody the other way round.
 static MIC: Mutex<Option<Mic>> = Mutex::new(None);
 static SPEAKERS: Mutex<Option<Speakers>> = Mutex::new(None);
-/// Held while a microphone opens or closes: also between leaving voice and joining again.
-static DEVICES: Mutex<()> = Mutex::new(());
+/// Held while a sound device opens or closes: also between leaving voice and joining again.
+pub static DEVICES: Mutex<()> = Mutex::new(());
 
 /// 10 ms from the microphone.
 ///
@@ -312,7 +316,14 @@ struct Link {
     task: tokio::task::JoinHandle<()>,
     connected: Arc<AtomicBool>,
     loud: Loud,
+    arrives: Arrives,
+    /// How loud they play here, in %.
+    volume: Arc<AtomicU32>,
 }
+
+/// For the stats, over about 5 s: the share of a friend's sound that came too late or never (the
+/// engine makes something up), and how long the rest waits here so that it plays evenly, in s.
+type Arrives = Arc<Mutex<[f64; 2]>>;
 
 impl Link {
     /// Calls `peer`, or answers their `offer`.
@@ -325,21 +336,22 @@ impl Link {
         let calls = offer.is_none();
         let (inbox, from_peer) = mpsc::unbounded_channel();
         inbox.send(offer.unwrap_or_default()).ok();
-        let (connected, loud) = (Arc::<AtomicBool>::default(), Loud::default());
+        let (connected, loud, arrives) = (Arc::<AtomicBool>::default(), Loud::default(), Arrives::default());
+        let volume = Arc::new(AtomicU32::new(100));
         let task = {
-            let (pc, connected, loud) = (pc.clone(), connected.clone(), loud.clone());
+            let (pc, connected, loud, arrives, volume) = (pc.clone(), connected.clone(), loud.clone(), arrives.clone(), volume.clone());
             tokio::spawn(async move {
                 let send = |mut json: Value| {
                     json["voice"] = id.into(); // not "link": older apps drop it
                     outbox.send((peer.clone(), json)).ok();
                 };
-                if let Err(error) = run_link(&pc, events, from_peer, calls, send, &connected, &loud).await {
+                if let Err(error) = run_link(&pc, events, from_peer, calls, send, &connected, &loud, &arrives, &volume).await {
                     eprintln!("voice: {error}");
                 }
                 connected.store(false, Relaxed);
             })
         };
-        Ok(Link { id, inbox, pc, task, connected, loud })
+        Ok(Link { id, inbox, pc, task, connected, loud, arrives, volume })
     }
 }
 
@@ -357,6 +369,7 @@ fn voice_opus(sdp: &str) -> String {
 }
 
 /// One link's signals, then how loud the friend is. Returns when the connection fails.
+#[allow(clippy::too_many_arguments)]
 async fn run_link(
     pc: &PeerConnection,
     mut events: mpsc::UnboundedReceiver<Event>,
@@ -365,7 +378,11 @@ async fn run_link(
     send: impl Fn(Value),
     connected: &AtomicBool,
     loud: &Loud,
+    arrives: &Arrives,
+    volume: &AtomicU32,
 ) -> Result<(), Error> {
+    let mut before = [0.0; 4];
+    let mut studio = false; // how we send now
     if calls {
         // Without this the offer says "send only", and the friend stays silent.
         let offer = pc.create_offer(OfferOptions { offer_to_receive_audio: Some(true), ..OfferOptions::default() }).await?;
@@ -421,12 +438,27 @@ async fn run_link(
                 }
             }
             _ = listen.tick(), if connected.load(Relaxed) => {
-                let level = pc.get_stats().await?.iter().find_map(|s| match s {
-                    RtcStats::InboundRtp(i) => Some(i.inbound.audio_level),
-                    _ => None,
-                });
-                if level.is_some_and(|level| level * 32768.0 > TALKING) {
+                if studio != STUDIO.load(Relaxed) {
+                    studio = !studio;
+                    for sender in pc.senders() {
+                        let mut parameters = sender.parameters();
+                        for encoding in &mut parameters.encodings {
+                            encoding.max_bitrate = Some(u64::from(if studio { STUDIO_BITRATE } else { BITRATE }));
+                        }
+                        sender.set_parameters(parameters)?;
+                    }
+                }
+                let stats = pc.get_stats().await?;
+                let Some(friend) = stats.iter().find_map(|s| if let RtcStats::InboundRtp(i) = s { Some(&i.inbound) } else { None }) else { continue };
+                // The engine measures after our volume. At 0 % we do not see them talk.
+                if friend.audio_level * 32768.0 > TALKING * f64::from(volume.load(Relaxed)) / 100.0 {
                     *loud.lock().unwrap() = Some(Instant::now());
+                }
+                let now = [friend.concealed_samples as f64, friend.total_samples_received as f64, friend.jitter_buffer_delay, friend.jitter_buffer_emitted_count as f64];
+                let [lost, all, waited, played] = [0, 1, 2, 3].map(|n| now[n] - before[n]);
+                before = now;
+                for (mean, new) in arrives.lock().unwrap().iter_mut().zip([lost / all.max(1.0), waited / played.max(1.0)]) {
+                    *mean += (new - *mean) / 25.0;
                 }
             }
         }
@@ -457,17 +489,18 @@ impl Voice {
     /// Joins, with an open microphone. The system may ask the user to allow it.
     pub fn new(me: String, outbox: Outbox) -> Result<Voice, Error> {
         let factory = PeerConnectionFactory::default();
-        factory.set_adm_playout_enabled(true);
         factory.set_adm_recording_enabled(false); // closed until `set_muted`; and tells our patch that this is the voice engine
         if !factory.acquire_platform_adm() {
             return Err("this computer has no sound device".into());
         }
+        devices::pick(&factory, false);
+        factory.set_adm_playout_enabled(true);
         let source = NativeAudioSource::new(plain(), RATE, 1, 0);
         let track = factory.create_audio_track("voice", source.clone());
         let loud = Loud::default();
         *SPEAKERS.lock().unwrap() = Some(Speakers::default());
         *MIC.lock().unwrap() = Some(Mic {
-            filter: Filter::new(),
+            filter: Filter::new(STUDIO.load(Relaxed)),
             convert: Convert::default(),
             source,
             muted: true,
@@ -519,6 +552,51 @@ impl Voice {
         let (open, factory) = (self.open.clone(), self.factory.clone());
         tokio::task::spawn_blocking(move || {
             let _one = DEVICES.lock().unwrap();
+            factory.set_adm_recording_enabled(false);
+            if open.load(Relaxed) {
+                devices::pick(&factory, true);
+                factory.set_adm_recording_enabled(true);
+            }
+        });
+    }
+
+    /// Studio voice on or off. The links follow by themselves.
+    pub fn set_studio(studio: bool) {
+        if STUDIO.swap(studio, Relaxed) != studio
+            && let Some(mic) = MIC.lock().unwrap().as_mut()
+        {
+            mic.filter = Filter::new(studio);
+        }
+    }
+
+    /// How loud each friend plays here, in % by name. Not there: 100. `deaf`: nobody plays.
+    pub fn set_volumes(&self, volumes: &BTreeMap<String, u32>, deaf: bool, users: &[User]) {
+        for user in users {
+            let Some(link) = self.links.get(&user.id) else { continue };
+            let volume = if deaf { 0 } else { volumes.get(&user.name).copied().unwrap_or(100) };
+            if link.volume.swap(volume, Relaxed) != volume {
+                lk::play_at(&link.pc, volume);
+            }
+        }
+    }
+
+    /// We use other speakers or another microphone now (devices.rs).
+    pub fn reopen(&mut self) {
+        if let Some(mic) = MIC.lock().unwrap().as_mut() {
+            mic.filter = Filter::new(STUDIO.load(Relaxed)); // another echo: learn it anew
+        }
+        if let Some(speakers) = SPEAKERS.lock().unwrap().as_mut() {
+            *speakers = Speakers::default();
+        }
+        (self.on_since, self.told) = (Instant::now(), false);
+        let (open, factory) = (self.open.clone(), self.factory.clone());
+        tokio::task::spawn_blocking(move || {
+            let _one = DEVICES.lock().unwrap();
+            factory.set_adm_recording_enabled(false);
+            factory.set_adm_playout_enabled(false);
+            devices::pick(&factory, false);
+            devices::pick(&factory, true);
+            factory.set_adm_playout_enabled(true); // after `drop` it is released: nothing opens
             factory.set_adm_recording_enabled(open.load(Relaxed));
         });
     }
@@ -591,7 +669,9 @@ impl Voice {
         let levels = MIC.lock().unwrap().as_ref().map_or([0.0; 3], |mic| mic.levels);
         let [mic, speakers, sent] = levels.map(|level| 20.0 * (level / 32768.0).max(1e-5).log10());
         let connected = self.links.values().filter(|l| l.connected.load(Relaxed)).count();
-        ("voice", format!("{connected} connected, microphone {mic:.0} dB, speakers {speakers:.0} dB, sent {sent:.0} dB"))
+        // Of the friend who arrives worst.
+        let [lost, waits] = self.links.values().map(|l| *l.arrives.lock().unwrap()).fold([0.0_f64; 2], |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
+        ("voice", format!("{connected} connected, microphone {mic:.0} dB, speakers {speakers:.0} dB, sent {sent:.0} dB, lost {:.1}%, waits {:.0} ms", lost * 100.0, waits * 1000.0))
     }
 }
 
@@ -647,8 +727,8 @@ mod tests {
     /// A friend talks and a film plays. The microphone hears it `air` pieces after the engines
     /// handed it over. The film's copy comes `film_late` pieces after the friend's.
     /// Returns how much quieter the echo leaves us in the last 2 s, in dB.
-    fn echo_left(sharing: bool, air: usize, film_late: usize) -> f64 {
-        let (mut speakers, mut filter) = (Speakers::default(), Filter::new());
+    fn echo_left(studio: bool, sharing: bool, air: usize, film_late: usize) -> f64 {
+        let (mut speakers, mut filter) = (Speakers::default(), Filter::new(studio));
         let (mut friend, mut left, mut right) = (Sound::new(1), Sound::new(2), Sound::new(3));
         let wait = if sharing { SHARE_WAIT } else { 0 };
         let mut on_the_way: VecDeque<Vec<i16>> = (0..air).map(|_| vec![0; PIECE]).collect();
@@ -684,36 +764,51 @@ mod tests {
         let watching = [4, 8, 20].into_iter().flat_map(|air| [0, 1, 2].map(|late| (false, air, late)));
         let sharing = [4, 8, 20].into_iter().flat_map(|air| [2, 4, 6].map(|late| (true, air, late)));
         std::thread::scope(|scope| {
-            let runs: Vec<_> = watching.chain(sharing).map(|(sharing, air, late)| ((sharing, air, late), scope.spawn(move || echo_left(sharing, air, late)))).collect();
+            let ways = watching.chain(sharing).flat_map(|way| [false, true].map(|studio| (studio, way)));
+            let runs: Vec<_> = ways.map(|(studio, way)| ((studio, way), scope.spawn(move || echo_left(studio, way.0, way.1, way.2)))).collect();
             let results: Vec<_> = runs.into_iter().map(|(what, run)| (what, run.join().unwrap().round())).collect();
-            println!("(sharing, air, film late), dB: {results:?}");
-            assert!(results.iter().all(|(_, less)| *less < -35.0), "{results:?}");
+            println!("(studio, (sharing, air, film late)), dB: {results:?}");
+            // Studio voice: the gain takes the rest for a quiet voice and lifts it 15 dB (seen without the gain: -39).
+            assert!(results.iter().all(|((studio, _), less)| *less < if *studio { -23.0 } else { -35.0 }), "{results:?}");
         });
     }
 
-    #[test]
-    fn our_own_voice_is_sent() {
-        // Alone, and over a film from our speakers that is as loud as we are.
-        for film_loud in [0.0, 1.0] {
-            let (mut filter, mut voice, mut film) = (Filter::new(), Sound::new(7), Sound::new(2));
-            let (mut said, mut sent) = (0.0, 0.0);
-            for n in 0..1500 {
-                let (mut own, mut heard, mut speakers) = (Vec::new(), Vec::new(), vec![0; PIECE * HEARD]);
-                for at in 0..PIECE {
-                    let (v, f) = (voice.next(), film.next() * film_loud);
-                    // The first 10 s: only the film.
-                    own.push(if n < 1000 { 0 } else { v as i16 });
-                    heard.push(own[at].saturating_add(f as i16));
-                    speakers[at * HEARD + 1] = f as i16;
-                }
-                let out = filter.pass(heard, speakers, 0).unwrap();
-                if n >= 1100 {
-                    (said, sent) = (said + loudness(&own), sent + loudness(&out));
-                }
+    /// We talk after 10 s, while a film plays that is `film_loud` times as loud at the microphone,
+    /// 30 ms late and a little bent, as from a small speaker. Returns the last 8 s that go out.
+    fn we_talk(film_loud: f64) -> Vec<i16> {
+        const LATE: usize = 3 * PIECE;
+        let (mut filter, mut voice, mut film) = (Filter::new(false), Sound::new(7), Sound::new(2));
+        let film: Vec<f64> = (0..1800 * PIECE).map(|_| film.next()).collect();
+        let mut out = Vec::new();
+        for n in 0..1800 {
+            let (mut heard, mut speakers) = (Vec::new(), vec![0; PIECE * HEARD]);
+            for at in 0..PIECE {
+                let (own, now) = (if n < 1000 { 0.0 } else { voice.next() * 0.3 }, n * PIECE + at);
+                let echo = now.checked_sub(LATE).map_or(0.0, |then| (film[then] / 16000.0).tanh() * 16000.0 * 0.3 * film_loud);
+                heard.push((own + echo) as i16);
+                speakers[at * HEARD + 1] = film[now] as i16;
             }
-            println!("film {film_loud}: said {said:.0}, sent {sent:.0}");
-            assert!(sent > said / 4.0);
+            let piece = filter.pass(heard, speakers, 0).unwrap();
+            if n >= 1000 {
+                out.extend(piece);
+            }
         }
+        out
+    }
+
+    #[test]
+    fn a_film_does_not_cut_our_voice() {
+        let (alone, mut good) = (we_talk(0.0), true);
+        for (film_loud, most) in [(0.3, 0.25), (1.0, 0.40), (3.0, 0.65)] {
+            let over_film = we_talk(film_loud);
+            // How much of our voice each 20 ms still has: what is left of the film does not count.
+            let dot = |a: &[i16], b: &[i16]| a.iter().zip(b).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum::<f64>();
+            let left: Vec<f64> = alone.chunks(2 * PIECE).zip(over_film.chunks(2 * PIECE)).filter(|(a, _)| loudness(a) > TALKING).map(|(a, b)| dot(a, b) / dot(a, a)).collect();
+            let cut = left.iter().filter(|&&left| left < 0.25).count() as f64 / left.len() as f64;
+            println!("film {film_loud}: {:.0}% of the voice cut, {:.2} left", cut * 100.0, left.iter().sum::<f64>() / left.len() as f64);
+            good &= cut < most;
+        }
+        assert!(good);
     }
 
     #[test]
@@ -782,6 +877,13 @@ mod tests {
         voice.follow(&all);
         let first = ids(&voice);
         assert_eq!((first.len(), first[0].0.as_str()), (1, "z"));
+        // Their volume goes by name. Deaf: silent, then as before.
+        let volumes = [("Z".into(), 150)].into();
+        let heard = [false, true, false].map(|deaf| {
+            voice.set_volumes(&volumes, deaf, &all);
+            voice.links["z"].volume.load(Relaxed)
+        });
+        assert_eq!(heard, [150, 0, 150]);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let sent: Vec<_> = std::iter::from_fn(|| out.try_recv().ok()).filter(|(_, json)| json["type"] == "offer").collect();
         assert_eq!((sent.len(), sent[0].0.as_str(), sent[0].1["voice"].as_u64()), (1, "z", Some(first[0].1)));
@@ -813,6 +915,7 @@ mod tests {
         *voice.called.get_mut("z").unwrap() -= CALL_AGAIN;
         voice.follow(&all);
         assert!(voice.links.contains_key("z"));
+        voice.reopen(); // other headphones
         voice.left("z");
         assert!(!voice.links.contains_key("z") && voice.called.is_empty());
     }
@@ -833,16 +936,22 @@ mod tests {
         tokio::spawn(async move { while let Some((_, json)) = for_b.recv().await { b_in.send(json).ok(); } });
         let mut sound = [Sound::new(1), Sound::new(2)];
         let mut clock = tokio::time::interval(Duration::from_millis(10));
-        for _ in 0..500 {
-            clock.tick().await;
-            for (source, sound) in sources.iter().zip(&mut sound) {
-                let data: Vec<i16> = (0..PIECE).map(|_| (sound.next() * 0.5) as i16).collect();
-                let frame = AudioFrame { data: data.into(), sample_rate: RATE, num_channels: 1, samples_per_channel: PIECE as u32 };
-                source.capture_frame(&frame).now_or_never();
+        let mut talk = async |pieces: u32| {
+            for _ in 0..pieces {
+                clock.tick().await;
+                for (source, sound) in sources.iter().zip(&mut sound) {
+                    let data: Vec<i16> = (0..PIECE).map(|_| (sound.next() * 0.5) as i16).collect();
+                    let frame = AudioFrame { data: data.into(), sample_rate: RATE, num_channels: 1, samples_per_channel: PIECE as u32 };
+                    source.capture_frame(&frame).now_or_never();
+                }
             }
-        }
+        };
+        talk(500).await;
         for link in [&a, &b] {
             assert!(link.connected.load(Relaxed) && talks(&link.loud));
+            let [lost, waits] = *link.arrives.lock().unwrap();
+            println!("lost {lost:.3}, waits {waits:.3} s");
+            assert!(lost < 0.1 && (0.005..0.3).contains(&waits));
             let stats = link.pc.get_stats().await.unwrap();
             let size = stats.iter().find_map(|s| match s {
                 RtcStats::OutboundRtp(o) => Some(o.sent.bytes_sent / o.sent.packets_sent),
@@ -851,5 +960,28 @@ mod tests {
             // About 97 without RED. The stats name only the codec inside it.
             assert!(size.unwrap() > 150, "no RED: {size:?} bytes in a packet");
         }
+        // What a sends in 4 s, and how loud (energy) b plays it.
+        let mut measure = async || {
+            let now = async || {
+                let sent = a.pc.get_stats().await.unwrap().iter().find_map(|s| if let RtcStats::OutboundRtp(o) = s { Some(o.sent.bytes_sent) } else { None });
+                let heard = b.pc.get_stats().await.unwrap().iter().find_map(|s| if let RtcStats::InboundRtp(i) = s { Some(i.inbound.total_audio_energy) } else { None });
+                (sent.unwrap(), heard.unwrap())
+            };
+            talk(50).await; // what was on its way
+            let before = now().await;
+            talk(400).await;
+            let after = now().await;
+            ((after.0 - before.0) as f64 * 8.0 / 4000.0, after.1 - before.1)
+        };
+        let usual = measure().await;
+        STUDIO.store(true, Relaxed);
+        lk::play_at(&b.pc, 200);
+        let studio = measure().await;
+        STUDIO.store(false, Relaxed);
+        lk::play_at(&b.pc, 0);
+        let silent = measure().await;
+        println!("(kbit/s, energy): {usual:?}, studio at 200 % {studio:?}, silent {silent:?}");
+        assert!(studio.0 > 2.0 * usual.0 && silent.0 < 1.3 * usual.0);
+        assert!((3.0..5.0).contains(&(studio.1 / usual.1)) && silent.1 < usual.1 / 1000.0); // the meter fades out
     }
 }

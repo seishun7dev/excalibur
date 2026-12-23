@@ -79,6 +79,15 @@ void AudioTrack::remove_sink(
   sinks_.erase(std::remove(sinks_.begin(), sinks_.end(), sink), sinks_.end());
 }
 
+// streamer: the receiver takes a new volume on this thread only.
+void AudioTrack::set_volume(double volume) const {
+  rtc_runtime_->signaling_thread()->BlockingCall([&] {
+    if (auto* source = track()->GetSource()) {
+      source->SetVolume(volume);
+    }
+  });
+}
+
 NativeAudioSink::NativeAudioSink(rust::Box<AudioSinkWrapper> observer,
                                  int sample_rate,
                                  int num_channels)

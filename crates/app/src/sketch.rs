@@ -111,13 +111,56 @@ pub fn underline(width: f32, color: u32) -> impl IntoElement {
     .h(px(10.))
 }
 
+/// A pencil arc (two passes) in the middle of the parent (which must be `relative`): `from` and `to`
+/// in turns, clockwise from the right. A whole turn and a bit is a circle.
+pub fn arc(id: &'static str, radius: f32, from: f32, to: f32, width: f32, color: u32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            for pass in 0..2 {
+                let seed = seed(id) + pass;
+                let near = |turn: f32, n: u32, out: f32| {
+                    let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+                    let radius = radius * out + bend(seed, n) * 1.1;
+                    bounds.center() + point(px(radius * cos), px(radius * sin))
+                };
+                let (from, to) = (from + bend(seed, 90) * 0.008, to + bend(seed, 91) * 0.008);
+                let steps = ((to - from) * 9.).ceil().max(2.) as u32;
+                let step = (to - from) / steps as f32;
+                let out = 1. / (step * std::f32::consts::PI).cos(); // a bent line's middle point lies outside
+                let mut line = PathBuilder::stroke(px(width));
+                line.move_to(near(from, 0, 1.));
+                for n in 1..=steps {
+                    let end = from + step * n as f32;
+                    line.curve_to(near(end, n * 2 + 1, 1.), near(end - step / 2., n * 2, out));
+                }
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, Background::from(rgba(color)));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// A round button's outline: the ends overlap a little.
+pub fn circle(id: &'static str, radius: f32, width: f32, color: u32) -> impl IntoElement {
+    arc(id, radius, -0.3, 0.72, width, color)
+}
+
+/// Where a knob's scale has the value `at` (0 to 1), in turns: from the bottom left, over the top.
+pub fn on_scale(at: f32) -> f32 {
+    0.375 + 0.75 * at
+}
+
 /// A small sign, `size` wide and high, in the text color. Points go from 0 to 1.
 fn sign(size: f32, lines: Vec<Vec<(f32, f32)>>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
             let at = |&(x, y): &(f32, f32)| bounds.origin + point(px(size * x), px(size * y));
-            let mut line = PathBuilder::stroke(px(1.5));
+            let mut line = PathBuilder::stroke(px(if size > 20. { 1.8 } else { 1.5 }));
             for points in &lines {
                 line.move_to(at(&points[0]));
                 for p in &points[1..] {
@@ -174,16 +217,80 @@ pub fn lock() -> impl IntoElement {
 }
 
 /// A microphone on its stand; `off`: crossed out.
-pub fn microphone(off: bool) -> impl IntoElement {
+pub fn microphone(size: f32, off: bool) -> impl IntoElement {
     let mut head: Vec<_> = (0..=8).map(|n| on_circle(0.22, 0.17, 0.5 + n as f32 / 16.)).collect();
     head.extend((0..=8).map(|n| on_circle(0.45, 0.17, n as f32 / 16.)));
     head.push(head[0]);
     let bow = (0..=8).map(|n| on_circle(0.45, 0.33, n as f32 / 16.)).collect();
     let mut lines = vec![head, bow, vec![(0.5, 0.78), (0.5, 0.96)], vec![(0.3, 0.96), (0.7, 0.96)]];
     if off {
-        lines.push(vec![(0.08, 0.06), (0.92, 0.94)]);
+        lines.push(CROSS.into());
+    }
+    sign(size, lines)
+}
+
+const CROSS: [(f32, f32); 2] = [(0.08, 0.06), (0.92, 0.94)];
+
+/// A loudspeaker with two waves; `off`: crossed out.
+pub fn speaker(off: bool) -> impl IntoElement {
+    let wave = |radius: f32, turn: f32| (0..=6).map(|n| on_circle(0.5, radius, turn * (n as f32 / 3. - 1.))).map(|(x, y)| (x - 0.06, y)).collect();
+    let mut lines = vec![vec![(0.06, 0.36), (0.24, 0.36), (0.48, 0.14), (0.48, 0.86), (0.24, 0.64), (0.06, 0.64), (0.06, 0.36)]];
+    lines.extend(if off { vec![CROSS.into()] } else { vec![wave(0.24, 0.13), wave(0.46, 0.14)] });
+    sign(16., lines)
+}
+
+/// Headphones: what we hear through; `off`: crossed out.
+pub fn headphones(off: bool) -> impl IntoElement {
+    let mut bow = vec![(0.1, 0.62)];
+    bow.extend((0..=10).map(|n| on_circle(0.48, 0.4, 0.5 + n as f32 / 20.)));
+    bow.push((0.9, 0.62));
+    let shell = |out: f32, inside: f32| vec![(out, 0.58), (inside, 0.58), (inside, 0.92), (out, 0.92), (out, 0.58)];
+    let mut lines = vec![bow, shell(0.1, 0.28), shell(0.9, 0.72)];
+    if off {
+        lines.push(CROSS.into());
     }
     sign(15., lines)
+}
+
+/// A star with four points: Studio voice.
+pub fn star(size: f32) -> impl IntoElement {
+    sign(size, vec![vec![(0.5, 0.04), (0.6, 0.4), (0.96, 0.5), (0.6, 0.6), (0.5, 0.96), (0.4, 0.6), (0.04, 0.5), (0.4, 0.4), (0.5, 0.04)]])
+}
+
+/// An open door with an arrow out.
+pub fn door() -> impl IntoElement {
+    sign(
+        15.,
+        vec![
+            vec![(0.55, 0.08), (0.1, 0.08), (0.1, 0.92), (0.55, 0.92)],
+            vec![(0.36, 0.5), (0.94, 0.5)],
+            vec![(0.72, 0.28), (0.94, 0.5), (0.72, 0.72)],
+        ],
+    )
+}
+
+/// Back to where we came from.
+pub fn back() -> impl IntoElement {
+    sign(12., vec![vec![(0.67, 0.08), (0.25, 0.5), (0.67, 0.92)]])
+}
+
+/// One slightly wavy pencil line, as high as the parent: between two halves.
+pub fn post(color: u32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let at = |x: f32, y: f32| bounds.origin + point(bounds.size.width * x, bounds.size.height * y);
+            let mut line = PathBuilder::stroke(px(1.1));
+            line.move_to(at(0.5, 0.0));
+            line.cubic_bezier_to(at(0.4, 1.0), at(0.1, 0.35), at(0.9, 0.6));
+            if let Ok(path) = line.build() {
+                window.paint_path(path, Background::from(rgba(color)));
+            }
+        },
+    )
+    .flex_none()
+    .w(px(3.))
+    .h_full()
 }
 
 /// One slightly wavy pencil line over the full width: between sections.

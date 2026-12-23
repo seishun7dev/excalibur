@@ -56,6 +56,7 @@ class AudioTrack : public MediaStreamTrack {
 
   void add_sink(const std::shared_ptr<NativeAudioSink>& sink) const;
   void remove_sink(const std::shared_ptr<NativeAudioSink>& sink) const;
+  void set_volume(double volume) const;  // streamer: 0 to 10, for received sound
 
  private:
   webrtc::AudioTrackInterface* track() const {

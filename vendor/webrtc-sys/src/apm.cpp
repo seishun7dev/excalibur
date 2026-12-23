@@ -34,6 +34,19 @@ AudioProcessingModule::AudioProcessingModule(
   echo.filter.refined.length_blocks = echo.filter.coarse.length_blocks = 20;  // 80 ms
   echo.filter.refined_initial.length_blocks =
       echo.filter.coarse_initial.length_blocks = 20;
+  // The engine's own settings are for a poor copy of the echo: they turned down our voice with the
+  // film (measured, film as loud as the voice: 39 % of the speech lost; with these 22 %). We have
+  // an exact copy, so more of the echo is taken out without touching the voice (erle), and the
+  // voice counts as heard as soon as it is as loud as the echo that is left.
+  echo.erle.max_l = 30;
+  echo.erle.max_h = 10;
+  auto& voice = echo.suppressor.dominant_nearend_detection;
+  voice.enr_threshold = 1;
+  voice.use_during_initial_phase = false;  // strict until the echo is learned: else a film's first second got out
+  echo.suppressor.nearend_tuning.mask_lf.enr_transparent = 10;
+  echo.suppressor.nearend_tuning.mask_lf.enr_suppress = 20;
+  echo.suppressor.nearend_tuning.mask_hf.enr_transparent = 5;
+  echo.suppressor.nearend_tuning.mask_hf.enr_suppress = 10;
   apm_ = webrtc::BuiltinAudioProcessingBuilder()
              .SetEchoCancellerConfig(echo, echo)
              .Build(webrtc::CreateEnvironment());

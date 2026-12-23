@@ -12,10 +12,11 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
-use windows::Win32::System::Com::{BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Com::{BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{Interface, Owned, Ref, implement};
@@ -156,13 +157,47 @@ unsafe fn read(capture: &IAudioCaptureClient) -> windows::core::Result<Vec<Vec<i
 
 /// The speakers Windows plays on now, and their id.
 unsafe fn default_speakers() -> windows::core::Result<(IMMDevice, String)> {
+    unsafe { default_device(eRender) }
+}
+
+unsafe fn default_device(flow: EDataFlow) -> windows::core::Result<(IMMDevice, String)> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let speakers = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let text = speakers.GetId()?;
+        let device = devices.GetDefaultAudioEndpoint(flow, eConsole)?;
+        let id = id(&device)?;
+        Ok((device, id))
+    }
+}
+
+/// The id of the device Windows uses (empty: none), and the id and name of each one: speakers and
+/// headphones, or (`input`) microphones.
+pub fn devices(input: bool) -> (String, Vec<(String, String)>) {
+    crate::gpu::start_com();
+    let flow = if input { eCapture } else { eRender };
+    // SAFETY: COM objects made and used on this thread only.
+    unsafe { (default_device(flow).map(|(_, id)| id).unwrap_or_default(), all_devices(flow).unwrap_or_default()) }
+}
+
+unsafe fn all_devices(flow: EDataFlow) -> windows::core::Result<Vec<(String, String)>> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let devices = devices.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        (0..devices.GetCount()?)
+            .map(|n| {
+                let device = devices.Item(n)?;
+                let name = device.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?;
+                Ok((id(&device)?, name.to_string()))
+            })
+            .collect()
+    }
+}
+
+unsafe fn id(device: &IMMDevice) -> windows::core::Result<String> {
+    unsafe {
+        let text = device.GetId()?;
         let id = text.to_string().unwrap_or_default();
         CoTaskMemFree(Some(text.0 as *const _));
-        Ok((speakers, id))
+        Ok(id)
     }
 }
 

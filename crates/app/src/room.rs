@@ -3,6 +3,7 @@
 // thread never waits on the network. The server may go away (Render sleeps): the links keep
 // running, and the room tries again by itself until it is back.
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -13,11 +14,13 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::capture::Frame;
+use crate::devices;
 use crate::lk::{self, Forward, LinkEvent, Stream, Video, Viewers, Watch};
 use crate::metrics;
 use crate::model::{Codec, Sound};
 use crate::reactions;
 use crate::signal::{self, Role, Socket};
+use crate::store::SoundCard;
 use crate::voice::Voice;
 
 /// An attempt to enter the room: the open connection and the server's first messages, up to the answer. Dropping it
@@ -36,10 +39,12 @@ pub enum Cmd {
     Accept(String),
     Refuse(String),
     Chat(String),
-    /// Turn the watched stream's sound off or on, for us only.
-    Mute(bool),
+    /// Devices, volumes and Studio voice, for us only. Also the first message.
+    SoundCard(SoundCard),
     /// Join voice, or turn the microphone off or on there: Some(muted). None: leave voice.
     Voice(Option<bool>),
+    /// Silence all friends, or not. Leaving voice ends it.
+    Deaf(bool),
     /// One of `reactions::EMOJI`, to everyone else.
     React(&'static str),
     /// As if the link we watch on failed.
@@ -85,6 +90,8 @@ pub enum RoomEvent {
     Voice(Option<bool>),
     /// Who talks now (their ids, ours too).
     Talking(Vec<String>),
+    /// This computer's speakers and microphones.
+    Devices(devices::Both),
     /// Our stream is over: someone else streams, or the encoder failed.
     StreamStopped(String),
     /// The stream we watched is over. `failed`: something broke, not a normal end.
@@ -198,6 +205,9 @@ struct RoomTask {
     watch: Option<Watch>,
     /// Apart from all of the above: its own engine and links.
     voice: Option<Voice>,
+    /// How loud each friend plays here (`SoundCard::people`).
+    volumes: BTreeMap<String, u32>,
+    deaf: bool,
     talking: Vec<String>,
     /// What the screen knows of `Forwarding`.
     told: (Vec<String>, Vec<String>),
@@ -235,6 +245,8 @@ impl RoomTask {
             watching: None,
             watch: None,
             voice: None,
+            volumes: BTreeMap::new(),
+            deaf: false,
             talking: Vec::new(),
             told: Default::default(),
             next_link: 1,
@@ -261,6 +273,8 @@ impl RoomTask {
         let mut keep_awake = tokio::time::interval(Duration::from_secs(5 * 60));
         let mut stats = tokio::time::interval(Duration::from_secs(1));
         let mut forwarding = tokio::time::interval(Duration::from_millis(200));
+        let mut devices = devices::changes();
+        let mut used = None;
         let join = this.join();
         this.attempt = Some(Box::pin(signal::until_awake(move || enter(join.clone()))));
         loop {
@@ -301,6 +315,18 @@ impl RoomTask {
                 _ = forwarding.tick() => {
                     this.forwarding();
                     this.follow_voice();
+                }
+                Some(now) = devices.recv() => {
+                    let of = |devices: &devices::Devices| (devices.used.clone(), devices.chosen);
+                    let new = (of(&now.output), of(&now.input));
+                    let old = used.replace(new.clone()).unwrap_or_else(|| new.clone());
+                    if old.0 != new.0 && let Some(watch) = &this.watch {
+                        watch.reopen_speakers();
+                    }
+                    if old != new && let Some(voice) = &mut this.voice {
+                        voice.reopen();
+                    }
+                    this.say(RoomEvent::Devices(now));
                 }
             }
         }
@@ -433,7 +459,13 @@ impl RoomTask {
                     server.send(ClientMsg::Chat { text }).ok();
                 }
             }
-            Cmd::Mute(muted) => lk::set_muted(muted, self.watch.as_ref()),
+            Cmd::SoundCard(card) => {
+                devices::choose(&card.output, &card.input); // `changes` answers
+                lk::set_volume(card.stream, self.watch.as_ref());
+                Voice::set_studio(card.studio);
+                self.volumes = card.people;
+                self.follow_voice();
+            }
             // Through the signal relay, so the server needs no change. An app without reactions
             // drops it: it names no link.
             Cmd::React(emoji) => {
@@ -442,6 +474,10 @@ impl RoomTask {
                 }
             }
             Cmd::Voice(muted) => self.set_voice(muted),
+            Cmd::Deaf(deaf) => {
+                self.deaf = deaf;
+                self.follow_voice();
+            }
             #[cfg(test)]
             Cmd::BreakLink => {
                 let link = &self.watch.as_ref().expect("a link").link;
@@ -457,7 +493,7 @@ impl RoomTask {
 
     fn set_voice(&mut self, mut muted: Option<bool>) {
         if muted.is_none() {
-            self.voice = None;
+            (self.voice, self.deaf) = (None, false);
         } else if self.voice.is_none() {
             match Voice::new(self.me.clone(), self.outbox.clone()) {
                 Ok(voice) => self.voice = Some(voice),
@@ -483,6 +519,7 @@ impl RoomTask {
             if self.users_fresh {
                 voice.follow(&self.users);
             }
+            voice.set_volumes(&self.volumes, self.deaf, &self.users);
             talking = voice.talking();
             if voice.no_sound() {
                 self.say(RoomEvent::Toast("Your microphone gives no sound. Is it connected, and may Excalibur use it (system settings, Privacy)?".into()));

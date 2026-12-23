@@ -2,6 +2,19 @@
 
 The app shows this file (the list sign beside the gear). Newest first, short lines, for the people in the room.
 
+## 0.47.0
+- The sound card at the bottom left: stream volume, microphone, join and leave voice
+- A ring around each friend's microphone sets how loud they are, up to twice as loud. Drag up or down; a click makes them silent
+- Deafen: the headphones on the card. All friends are silent and your microphone is off, until you click again
+- Choose your speakers and your microphone: click their names on the card
+- Studio voice: clearer, without the noise filter. It is under the microphone's name
+- A click on the room name at the top copies it, with the password. "Tell a friend" is gone
+
+## 0.46.1
+- Your voice is cut much less while a film or game plays from your speakers
+- Voice and the stream follow when you plug in or remove headphones, or choose another device
+- The stats panel (Cmd-I) shows how much of a friend's voice got lost on the way
+
 ## 0.46.0
 - The microphone shortcut works in every app, also in a game, while you are in voice
 - "Mic on" turns green while you talk, also when you are alone in voice

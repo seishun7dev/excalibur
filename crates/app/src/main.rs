@@ -5,6 +5,7 @@
 //
 // Files: main.rs (Root, window), model.rs (choices), theme.rs (colors, fonts, type scale),
 // widgets.rs (buttons, picker), sketch.rs (pencil lines), textfield.rs (text field), screens.rs (welcome and room), share_picker.rs (what to share),
+// sound_card.rs (sound at the bottom left, and the rings on people), devices.rs (speakers and microphones),
 // store.rs (saved settings), chat.rs (messages and history file), room.rs (the room: server, people, links), lk.rs (engine links),
 // voice.rs (voice: its own engine and links),
 // capture.rs + own_encoder.rs (streamer; hdr.rs on the Mac), video_view.rs (Mac view),
@@ -18,6 +19,7 @@ mod capture;
 mod chat;
 #[cfg(target_os = "macos")]
 mod colors;
+mod devices;
 mod frame_view;
 mod glow;
 mod tap;
@@ -38,6 +40,7 @@ mod screens;
 mod share_picker;
 mod signal;
 mod sketch;
+mod sound_card;
 mod store;
 mod textfield;
 mod theme;
@@ -49,11 +52,12 @@ mod video_view;
 mod voice;
 mod widgets;
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, ScrollHandle, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, ScrollHandle, TitlebarOptions, Window, WindowBounds, WindowOptions,
     actions, div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, size,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -134,8 +138,6 @@ struct Root {
     asking: Vec<String>,
     passing_to: Vec<String>,
     people_scroll: ScrollHandle,
-    /// "Tell a friend" was opened while others are here. Alone it is always open.
-    invite_open: bool,
     /// No server connection, since.
     away: Option<Instant>,
     /// "Retry" was pressed at.
@@ -153,7 +155,6 @@ struct Root {
     /// The screen stays on while we stream or watch.
     awake: Option<awake::Awake>,
     watching: bool,
-    show_password: bool,
 
     // Chat: the messages (history file: chat.rs), the input, and whether the panel is open.
     messages: Vec<chat::Message>,
@@ -185,10 +186,18 @@ struct Root {
     video: Option<Entity<VideoView>>,
     /// The streamer's preview is hidden by default.
     hide_preview: bool,
-    /// The watched stream's sound is off, until the app closes (lk.rs keeps the same).
-    muted: bool,
+    /// This computer's speakers and microphones (devices.rs).
+    devices: devices::Both,
+    /// The sound card shows one of its back sides.
+    card_side: Option<sound_card::Side>,
+    /// A volume knob that the mouse holds now.
+    turn: Option<sound_card::Turn>,
+    /// How loud each silent knob was before: a second click brings it back.
+    before: HashMap<sound_card::Knob, u32>,
     /// We are in voice: is our microphone off?
     voice: Option<bool>,
+    /// We silenced all friends, which also turns our microphone off: was it off before?
+    deaf: Option<bool>,
     /// While in voice: the microphone shortcut works in every app. None there: another app has the keys.
     shortcut: Option<GlobalHotKeyManager>,
     /// The sharer's bar (overlay.rs) follows our stream.
@@ -259,7 +268,6 @@ impl Root {
             asking: Vec::new(),
             passing_to: Vec::new(),
             people_scroll: ScrollHandle::new(),
-            invite_open: false,
             away: None,
             retried: None,
             toasts: Vec::new(),
@@ -270,7 +278,6 @@ impl Root {
             live_since: None,
             awake: None,
             watching: false,
-            show_password: false,
             messages: Vec::new(),
             chat_input: cx.new(|cx| TextField::new("Say something…", "", false, MAX_CHAT, cx)),
             chat_scroll: ScrollHandle::new(),
@@ -289,8 +296,12 @@ impl Root {
             #[cfg(target_os = "macos")]
             video: None,
             hide_preview: true,
-            muted: false,
+            devices: Default::default(),
+            card_side: None,
+            turn: None,
+            before: HashMap::new(),
             voice: None,
+            deaf: None,
             shortcut: None,
             bar_runs: false,
             talking: Vec::new(),
@@ -450,7 +461,9 @@ impl Root {
         (self.saved.name, self.saved.room, self.saved.password) = (name.clone(), room_name.clone(), password.clone());
         self.opening_since = Some(Instant::now());
         let (events, from_room) = async_channel::unbounded();
-        self.room = Some(Room::open(name, room_name, password, events));
+        let room = Room::open(name, room_name, password, events);
+        room.send(Cmd::SoundCard(self.saved.card.clone()));
+        self.room = Some(room);
         self.room_events = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = from_room.recv().await {
                 if this.update_in(cx, |root, window, cx| root.on_room_event(event, window, cx)).is_err() {
@@ -541,6 +554,7 @@ impl Root {
             RoomEvent::Link(state) => self.link = state,
             RoomEvent::Voice(voice) => self.on_voice(voice, cx),
             RoomEvent::Talking(ids) => self.talking = ids,
+            RoomEvent::Devices(devices) => self.devices = devices,
             RoomEvent::StreamStopped(text) => {
                 self.stop_stream(cx);
                 self.error = Some(("Stream stopped", text));
@@ -601,20 +615,44 @@ impl Root {
         self.reactions.update(cx, |r, cx| r.add(emoji, cx));
     }
 
-    /// Mute on the video: the stream's sound, on this computer only.
-    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        self.muted = !self.muted;
-        if let Some(room) = &self.room {
-            room.send(Cmd::Mute(self.muted));
-        }
+    /// The room's name at the top: a friend needs it, and the password.
+    pub fn copy_room(&mut self, cx: &mut Context<Self>) {
+        let (text, what) = if self.has_password {
+            (format!("Room: {}\nPassword: {}", self.saved.room, self.saved.password), "room name and password")
+        } else {
+            (self.saved.room.clone(), "room name")
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast(format!("Copied: {what}."), cx);
         cx.notify();
     }
 
     /// Join voice, turn the microphone off or on there (Some(muted)), or leave voice (None).
     pub fn set_voice(&mut self, muted: Option<bool>) {
         if let Some(room) = &self.room {
+            // Who talks wants to hear the answer.
+            if muted == Some(false) && self.deaf.take().is_some() {
+                room.send(Cmd::Deaf(false));
+            }
             room.send(Cmd::Voice(muted)); // RoomEvent::Voice says what came of it
         }
+    }
+
+    /// Deafen: all friends silent and our microphone off, or both as they were.
+    pub fn toggle_deaf(&mut self, cx: &mut Context<Self>) {
+        let (Some(room), Some(muted)) = (&self.room, self.voice) else { return };
+        room.send(Cmd::Deaf(self.deaf.is_none()));
+        let microphone_off = match self.deaf.take() {
+            Some(before) => before,
+            None => {
+                self.deaf = Some(muted);
+                true
+            }
+        };
+        if microphone_off != muted {
+            self.set_voice(Some(microphone_off));
+        }
+        cx.notify();
     }
 
     fn toggle_mic(&mut self) {
@@ -627,7 +665,7 @@ impl Root {
     fn on_voice(&mut self, voice: Option<bool>, cx: &mut Context<Self>) {
         let was_in = std::mem::replace(&mut self.voice, voice).is_some();
         if voice.is_none() {
-            self.shortcut = None;
+            (self.shortcut, self.deaf) = (None, None);
         } else if !was_in {
             let keys = Modifiers::SHIFT | if cfg!(windows) { Modifiers::CONTROL } else { Modifiers::META };
             let register = || {
@@ -702,7 +740,8 @@ impl Root {
             std::thread::spawn(move || drop(room));
         }
         (self.joined, self.away, self.error, self.users) = (false, None, None, Vec::new());
-        (self.asking, self.passing_to, self.invite_open) = (Vec::new(), Vec::new(), false);
+        (self.asking, self.passing_to) = (Vec::new(), Vec::new());
+        (self.card_side, self.turn) = (None, None);
         self.on_voice(None, cx);
         self.talking = Vec::new();
         self.toasts.clear();

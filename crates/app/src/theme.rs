@@ -6,6 +6,8 @@ pub const BG: u32 = 0x16140f;
 pub const BG_WARM: u32 = 0x241d14;
 pub const BG_VIDEO: u32 = 0x0a0a0c;
 pub const SURFACE: u32 = 0x22201b;
+/// The sound card.
+pub const CARD: u32 = 0x2c251b;
 pub const TEXT: u32 = 0xf4ecdf;
 pub const TEXT_DIM: u32 = 0x9a907f;
 pub const TEXT_MUTE: u32 = 0x948978;
@@ -15,6 +17,10 @@ pub const ACCENT: u32 = 0xe6a35f;
 pub const ACCENT_HI: u32 = 0xf0b370;
 pub const ACCENT_DARK_TEXT: u32 = 0x1a1612;
 pub const VOICE: u32 = 0x7ec8a4;
+/// The microphone's button on the sound card: its color, brighter while we talk, and its light.
+pub const VOICE_SUB: u32 = 0x7ec8a41f;
+pub const VOICE_HI: u32 = 0x7ec8a42e;
+pub const VOICE_LIGHT: u32 = 0x7ec8a466;
 pub const DANGER: u32 = 0xe07b6a;
 
 pub const ACCENT_SUB: u32 = 0xe6a35f24;
@@ -30,6 +36,7 @@ pub const SKETCH: u32 = 0xfff0dc59;
 pub const SKETCH_LIGHT: u32 = 0xffe2bdcc;
 pub const SKETCH_AMBER: u32 = 0xe6a35fcc;
 pub const SKETCH_RED: u32 = 0xe07b6ab3;
+pub const SKETCH_GREEN: u32 = 0x7ec8a4b3;
 pub const BORDER: u32 = 0xfff0dc14;
 pub const BORDER_HI: u32 = 0xfff0dc2e;
 pub const FIELD: u32 = 0x00000040;

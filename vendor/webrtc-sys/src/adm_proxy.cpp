@@ -475,6 +475,13 @@ int32_t AdmProxy::RecordingDeviceName(uint16_t index,
 }
 
 int32_t AdmProxy::SetPlayoutDevice(uint16_t index) {
+  if (index == UINT16_MAX) {  // streamer: the one the system uses
+#if defined(WEBRTC_WIN)
+    return SetPlayoutDevice(kDefaultDevice);
+#else
+    index = 0;
+#endif
+  }
   return RunOnWorker([this, index] {
     RTC_DCHECK_RUN_ON(worker_thread_);
     selected_playout_device_ = DeviceSelection(index);
@@ -498,6 +505,13 @@ int32_t AdmProxy::SetPlayoutDevice(WindowsDeviceType device) {
 }
 
 int32_t AdmProxy::SetRecordingDevice(uint16_t index) {
+  if (index == UINT16_MAX) {  // streamer: the one the system uses
+#if defined(WEBRTC_WIN)
+    return SetRecordingDevice(kDefaultDevice);
+#else
+    index = 0;
+#endif
+  }
   return RunOnWorker([this, index] {
     RTC_DCHECK_RUN_ON(worker_thread_);
     selected_recording_device_ = DeviceSelection(index);

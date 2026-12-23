@@ -10,6 +10,7 @@ use crate::room::LinkState;
 use crate::screens::light;
 use crate::sketch::Branch;
 use crate::widgets::{primary_button, small_button};
+use crate::sound_card::{Knob, ring};
 use crate::{Root, sketch, theme};
 
 /// Row heights in pixels: a person, and a person who asks (with Accept and No).
@@ -152,7 +153,18 @@ fn person(root: &Root, rows: &[Row], at: usize, cx: &mut Context<Root>) -> State
     let asks = root.asking.contains(&user.id);
     let lamp = row.streams;
     let lit = row.under.is_some() && !row.dotted;
-    let note: Option<SharedString> = if lamp {
+    let you = user.id == root.me;
+    let voice = if you { root.voice } else { user.state.voice };
+    // How loud they play here: only while we hear them.
+    let knob = Some(Knob::Friend(user.name.clone())).filter(|_| !you && voice.is_some() && root.voice.is_some());
+    let turning = knob.as_ref().is_some_and(|knob| root.turning(knob));
+    let volume = knob.as_ref().map(|knob| root.volume(knob));
+    let silent = volume == Some(0) && !turning && !asks && !row.dotted;
+    let note: Option<SharedString> = if turning {
+        volume.map(|volume| format!("{volume} %").into())
+    } else if silent {
+        Some("silent for you".into())
+    } else if lamp {
         Some("streaming".into())
     } else if asks {
         Some("wants to watch from you".into())
@@ -175,8 +187,6 @@ fn person(root: &Root, rows: &[Row], at: usize, cx: &mut Context<Root>) -> State
             _ if lit => face.bg(rgba(theme::ACCENT_SUB)).border_1().border_color(rgba(theme::ACCENT_RING)).text_color(rgb(theme::ACCENT_HI)),
             _ => face.bg(rgba(theme::HOVER)).border_1().border_color(rgba(theme::BORDER_HI)).text_color(rgb(theme::TEXT_DIM)),
         });
-    let you = user.id == root.me;
-    let voice = if you { root.voice } else { user.state.voice };
     let talks = voice == Some(false) && root.talking.contains(&user.id);
     let face = face.when(talks, |face| face.border_2().border_color(rgb(theme::VOICE)));
     div()
@@ -204,13 +214,17 @@ fn person(root: &Root, rows: &[Row], at: usize, cx: &mut Context<Root>) -> State
                             div()
                                 .truncate()
                                 .text_size(px(theme::SIZE_CAPTION))
-                                .text_color(rgb(if lamp || row.dotted { theme::ACCENT } else { theme::TEXT_DIM }))
+                                .text_color(rgb(if turning || lamp && !silent || row.dotted { theme::ACCENT } else { theme::TEXT_DIM }))
                                 .child(note)
                         })),
                 )
                 .children(voice.map(|muted| {
                     let color = if talks { theme::VOICE } else { theme::TEXT_DIM };
-                    div().flex_none().text_color(rgb(color)).child(sketch::microphone(muted))
+                    let sign = div().flex_none().w(px(32.)).flex().justify_center().text_color(rgb(color));
+                    match knob {
+                        Some(knob) => sign.child(ring(root, knob, muted, cx)),
+                        None => sign.child(sketch::microphone(15., muted)),
+                    }
                 }))
                 .children(button(root, row, cx)),
         )

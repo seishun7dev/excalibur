@@ -11,7 +11,7 @@ Share your screen at up to 4K 60 fps, straight from one computer to another. The
 | `crates/protocol` | The messages between the server and its clients |
 | `crates/server` | The server: rooms, people, chat |
 | `web` | The web page. The server does not serve it yet, and it still uses its old message format. |
-| `vendor` | Three patched libraries. Our changes are marked `streamer:` |
+| `vendor` | Four patched libraries. Our changes are marked `streamer:` |
 
 ## Run
 
@@ -81,11 +81,13 @@ The WebRTC engine is Google's, through LiveKit's `libwebrtc`.
 | `main.rs` | The window, its state and its keys |
 | `screens.rs`, `widgets.rs`, `theme.rs`, `sketch.rs`, `textfield.rs` | What you see |
 | `people.rs` | The left pane: who gets the picture from whom |
+| `sound_card.rs` | The sound card below it, and the volume ring on each friend |
 | `model.rs` | The choices in the settings. H.264 is the default codec. |
 | `share_picker.rs` | Choose a display, window or app to share |
 | `room.rs`, `signal.rs` | The room and its one server connection |
 | `lk.rs` | The WebRTC links: one encoder for all viewers, and passing a stream on |
 | `voice.rs` | Voice: its own engine and links, echo and noise taken out |
+| `devices.rs` | The speakers and microphones: which ones there are, our choice, and when they change |
 | `overlay.rs` | The sharer's bar on top of other apps: microphone, how many watch, Stop |
 | `capture.rs`, `capture/` | Screen and sound capture for each system |
 | `own_encoder.rs`, `own_encoder/` | Video encoder for each system |

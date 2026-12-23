@@ -143,19 +143,23 @@ pub fn switch(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> 
         .cursor_pointer()
         .text_color(rgb(theme::TEXT_DIM))
         .child(label)
-        .child(
-            div()
-                .relative()
-                .w(px(34.))
-                .h(px(20.))
-                .p(px(3.))
-                .flex()
-                .when(on, |track| track.justify_end())
-                .rounded_full()
-                .bg(if on { rgb(theme::ACCENT) } else { rgba(theme::BORDER) })
-                .child(sketch::outline(id, if on { theme::SKETCH_LIGHT } else { theme::SKETCH }))
-                .child(div().size(px(14.)).rounded_full().bg(rgb(if on { theme::ACCENT_DARK_TEXT } else { theme::TEXT_DIM }))),
-        )
+        .child(small_switch(id, on))
+}
+
+/// The switch alone.
+pub fn small_switch(id: &'static str, on: bool) -> Div {
+    div()
+        .flex_none()
+        .relative()
+        .w(px(34.))
+        .h(px(20.))
+        .p(px(3.))
+        .flex()
+        .when(on, |track| track.justify_end())
+        .rounded_full()
+        .bg(if on { rgb(theme::ACCENT) } else { rgba(theme::BORDER) })
+        .child(sketch::outline(id, if on { theme::SKETCH_LIGHT } else { theme::SKETCH }))
+        .child(div().size(px(14.)).rounded_full().bg(rgb(if on { theme::ACCENT_DARK_TEXT } else { theme::TEXT_DIM })))
 }
 
 // Small uppercase label above a group of controls.

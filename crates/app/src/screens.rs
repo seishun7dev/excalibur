@@ -5,7 +5,7 @@ use std::time::Duration;
 use std::sync::atomic::Ordering::Relaxed;
 
 use gpui::{
-    AnyElement, BoxShadow, ClipboardItem, Context, Div, Entity, FontWeight, Hsla, Stateful, StyleRefinement, div, point, prelude::*, px, relative, rgb, rgba,
+    AnyElement, BoxShadow, Context, Div, Entity, FontWeight, Hsla, Stateful, StyleRefinement, div, point, prelude::*, px, relative, rgb, rgba,
 };
 
 use crate::model::{CODECS, FPS, QUALITIES, SOUNDS, audios};
@@ -14,6 +14,7 @@ use crate::room::LinkState;
 use crate::textfield::TextField;
 use crate::update::Step;
 use crate::widgets::{danger_button, picker, primary_button, section_title, sign_button, small_button, switch, text_button};
+use crate::sound_card::{self, Knob};
 use crate::{Knock, Root, capture, chat, metrics, people, sketch, theme};
 
 fn color(hex: u32) -> Hsla {
@@ -287,7 +288,9 @@ fn top_bar(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                 .gap_4()
                 .child(div().font_family(theme::FONT_BRAND).text_size(px(theme::SIZE_BRAND)).child("Excalibur"))
                 .child(
+                    // A click copies what a friend needs to come in.
                     div()
+                        .id("room-chip")
                         .flex()
                         .items_center()
                         .gap_2()
@@ -296,6 +299,9 @@ fn top_bar(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                         .rounded_full()
                         .border_1()
                         .border_color(rgba(theme::ACCENT_RING))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(rgb(theme::ACCENT)))
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_room(cx)))
                         .bg(rgba(theme::ACCENT_SUB))
                         .text_size(px(theme::SIZE_SMALL))
                         .text_color(color(theme::ACCENT))
@@ -332,78 +338,6 @@ fn top_bar(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
 }
 
 pub fn left_rail(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
-    let copy_row = |id: &'static str, label: &'static str, value: String, shown: String| {
-        div()
-            .id(id)
-            .px_3()
-            .py_2()
-            .flex()
-            .items_center()
-            .justify_between()
-            .rounded_md()
-            .border_1()
-            .border_color(rgba(theme::BORDER))
-            .bg(rgba(theme::FIELD))
-            .cursor_pointer()
-            .hover(|s| s.border_color(rgba(theme::BORDER_HI)))
-            .child(
-                div()
-                    .min_w_0()
-                    .child(div().text_size(px(theme::SIZE_TINY)).text_color(color(theme::TEXT_ON_AMBER)).child(label))
-                    .child(div().truncate().font_family(theme::FONT_MONO).font_weight(FontWeight::SEMIBOLD).child(shown)),
-            )
-            .child(div().text_size(px(theme::SIZE_CAPTION)).text_color(color(theme::TEXT_ON_AMBER)).child("copy"))
-            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone())))
-    };
-    let password = root.saved.password.clone();
-    let alone = root.users.len() < 2;
-    let open = alone || root.invite_open;
-    let tell = div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgba(theme::ACCENT_RING))
-        .bg(rgba(theme::ACCENT_SUB))
-        .child(
-            div()
-                .id("invite")
-                .m(px(-12.)) // the whole line can be clicked, up to the card's edge
-                .p_3()
-                .text_size(px(theme::SIZE_TINY))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color(theme::ACCENT))
-                .child(match () {
-                    _ if alone => "TELL A FRIEND",
-                    _ if open => "TELL A FRIEND  −",
-                    _ => "TELL A FRIEND  +",
-                })
-                .when(!alone, |d| {
-                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                        this.invite_open = !this.invite_open;
-                        cx.notify();
-                    }))
-                }),
-        )
-        .when(open, |d| {
-            d.child(div().text_size(px(theme::SIZE_SMALL)).text_color(color(theme::TEXT_ON_AMBER)).child("Say this out loud. They type it on their computer:"))
-                .child(copy_row("copy-room", "ROOM", root.saved.room.clone(), root.saved.room.clone()))
-        })
-        .when(open && root.has_password, |d| {
-            let shown = if root.show_password { password.clone() } else { "••••••••".into() };
-            d.child(copy_row("copy-password", "PASSWORD", password.clone(), shown)).child(
-                text_button("reveal-password", if root.show_password { "Hide password" } else { "Show password" })
-                    .text_size(px(theme::SIZE_CAPTION))
-                    .text_color(color(theme::TEXT_ON_AMBER))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_password = !this.show_password;
-                        cx.notify();
-                    })),
-            )
-        });
-
     // Only news: the rest shows in the list and on the video.
     let away = root.server_away().then(|| {
         let status = if root.retried.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) { "Trying…" } else { "Server away" };
@@ -432,8 +366,9 @@ pub fn left_rail(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
         .bg(rgb(theme::SURFACE))
         .child(section_title("IN THE ROOM"))
         .child(people::list(root, cx).flex_1().min_h_0())
-        .child(tell)
         .children(away)
+        .child(sound_card::card(root, cx))
+        .child(sound_card::follow_mouse(cx))
 }
 
 /// Short messages and the error box, at the top of the video: also seen in full screen.
@@ -612,11 +547,13 @@ fn video_area(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_full_screen(window, cx)))
             });
             let mute = root.watching.then(|| {
-                small_button("mute", if root.muted { "Unmute stream" } else { "Mute stream" }).on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
+                small_button("mute", if root.volume(&Knob::Stream) == 0 { "Unmute stream" } else { "Mute stream" }).on_click(cx.listener(|this, _, _, cx| this.silence(Knob::Stream, cx)))
             });
-            // In the window these two are in the action bar.
+            // In the window they are in the action bar and on the sound card.
             let reactions = root.full_screen.then(|| reaction_buttons(root, cx)).flatten();
-            let microphone = root.voice.filter(|_| root.full_screen).map(|muted| own_microphone(root, muted, cx));
+            let microphone = root.voice.filter(|_| root.full_screen).map(|muted| {
+                microphone_button(root, muted).on_click(cx.listener(move |this, _, _, _| this.set_voice(Some(!muted))))
+            });
             let on_video = |button: AnyElement| div().rounded_md().bg(rgba(0x00000099)).child(button);
             let buttons = [reactions.map(Div::into_any_element), preview.map(Stateful::into_any_element), microphone.map(Stateful::into_any_element), mute.map(Stateful::into_any_element), full_screen.map(Stateful::into_any_element)];
             d.child(
@@ -736,18 +673,13 @@ pub fn chat_panel(root: &Root, cx: &mut Context<Root>) -> Div {
         )
 }
 
-/// In voice: turns our microphone off or on.
-fn own_microphone(root: &Root, muted: bool, cx: &mut Context<Root>) -> Stateful<Div> {
-    microphone_button(root, muted).on_click(cx.listener(move |this, _, _, _| this.set_voice(Some(!muted))))
-}
-
 /// Red: off. Green: it hears us talk.
 pub fn microphone_button(root: &Root, muted: bool) -> Stateful<Div> {
     small_button("microphone", if muted { "Mic off" } else { "Mic on" })
         .gap_2()
         .when(muted, |b| b.text_color(rgb(theme::DANGER)))
         .when(!muted && root.talking.contains(&root.me), |b| b.text_color(rgb(theme::VOICE)))
-        .child(sketch::microphone(muted))
+        .child(sketch::microphone(15., muted))
 }
 
 fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
@@ -794,12 +726,6 @@ fn action_bar(root: &Root, cx: &mut Context<Root>) -> Div {
         .child(main)
         .when(root.streaming(), |d| {
             d.child(small_button("change-source", "Change source").on_click(cx.listener(|this, _, _, cx| this.open_share_picker(cx))))
-        })
-        .map(|d| match root.voice {
-            None => d.child(small_button("join-voice", "Join voice").on_click(cx.listener(|this, _, _, _| this.set_voice(Some(false))))),
-            Some(muted) => d
-                .child(own_microphone(root, muted, cx))
-                .child(small_button("leave-voice", "Leave voice").on_click(cx.listener(|this, _, _, _| this.set_voice(None)))),
         })
         .child(right)
 }

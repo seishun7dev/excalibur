@@ -42,6 +42,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::capture::{self, Frame};
+use crate::devices;
 use crate::metrics;
 use crate::model::{Codec, Sound};
 use crate::room::RoomEvent;
@@ -79,17 +80,22 @@ pub enum Video {
     ReceiveEncoded(async_channel::Sender<Vec<u8>>),
 }
 
-/// The viewer turned the stream's sound off. Kept over a replaced link and the next stream.
-static MUTED: Mutex<bool> = Mutex::new(false);
+/// How loud the stream plays here, in %. Kept over a replaced link and the next stream.
+static VOLUME: Mutex<u32> = Mutex::new(100);
 
-/// Turns a viewer link's received sound on or off, as `MUTED` says. The engine keeps receiving
-/// it, so it comes back at once and in sync. The lock is held to the end: a new link and the
-/// button cannot leave an old value.
-fn apply_mute(pc: &PeerConnection) {
-    let muted = MUTED.lock().unwrap();
+/// Gives a viewer link's received sound its `VOLUME`. At 0 the engine keeps receiving it, so it
+/// comes back at once and in sync. The lock is held to the end: a new link and the knob cannot
+/// leave an old value.
+fn apply_volume(pc: &PeerConnection) {
+    let volume = VOLUME.lock().unwrap();
+    play_at(pc, *volume);
+}
+
+/// How loud the sound that this link receives plays, in % (100: as it comes).
+pub fn play_at(pc: &PeerConnection, percent: u32) {
     for receiver in pc.receivers() {
         if let Some(MediaStreamTrack::Audio(track)) = receiver.track() {
-            track.set_enabled(!*muted);
+            track.set_volume(f64::from(percent) / 100.0);
         }
     }
 }
@@ -280,7 +286,7 @@ async fn run_link(
                         let offer = SessionDescription::parse(&text("sdp"), SdpType::Offer)
                             .map_err(|e| format!("bad offer: {e:?}"))?;
                         pc.set_remote_description(offer).await?;
-                        apply_mute(pc); // before the first sound
+                        apply_volume(pc); // before the first sound
                         let answer = pc.create_answer(AnswerOptions::default()).await?;
                         // Our own copy needs stereo=1 too: the engine's Opus decoder reads it
                         // from here and decodes mono without it. The streamer sets the bitrate.
@@ -543,10 +549,11 @@ impl Watch {
         report: mpsc::UnboundedSender<LinkEvent>,
     ) -> Result<Watch, Error> {
         let (pc, events) = new_pc(factory, Some(BITRATES))?;
-        // The engine plays received sound on the default speaker (its own jitter buffer and
-        // sync with the video). Released in Drop.
-        factory.set_adm_playout_enabled(true);
+        // The engine plays received sound on the speakers (its own jitter buffer and sync with
+        // the video). Released in Drop.
         factory.acquire_platform_adm();
+        devices::pick(factory, false);
+        factory.set_adm_playout_enabled(true);
         match video {
             #[cfg(windows)]
             Video::ReceiveEncoded(out) => crate::tap::set_sink(Some(out)),
@@ -708,11 +715,25 @@ fn pass_on(sources: Arc<Mutex<Vec<ViewerSource>>>, codec: Codec) -> crate::tap::
     })
 }
 
-/// The Mute button: for the running watch, if any, and every later one.
-pub fn set_muted(muted: bool, watch: Option<&Watch>) {
-    *MUTED.lock().unwrap() = muted;
+/// The stream's knob, in %: for the running watch, if any, and every later one.
+pub fn set_volume(percent: u32, watch: Option<&Watch>) {
+    *VOLUME.lock().unwrap() = percent;
     if let Some(watch) = watch {
-        apply_mute(&watch.link.pc);
+        apply_volume(&watch.link.pc);
+    }
+}
+
+impl Watch {
+    /// Plays on the speakers that we or the system chose now (devices.rs).
+    pub fn reopen_speakers(&self) {
+        let factory = self.factory.clone();
+        // It takes a while. If the watch ends meanwhile, it is released: nothing opens.
+        tokio::task::spawn_blocking(move || {
+            let _one = crate::voice::DEVICES.lock().unwrap();
+            factory.set_adm_playout_enabled(false);
+            devices::pick(&factory, false);
+            factory.set_adm_playout_enabled(true);
+        });
     }
 }
 
@@ -1337,24 +1358,25 @@ mod tests {
         after.0 - before.0
     }
 
-    /// Mute: a quiet tone arrives, is silent while muted (also on a new link), and comes back.
+    /// The knob: a quiet tone arrives, plays as loud as it says (also on a new link), and at 0 not at all.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "plays a quiet tone on the speakers"]
-    async fn mute_silences_the_stream() {
+    async fn the_knob_sets_the_volume() {
         let factory = PeerConnectionFactory::default();
         let mut stream = tone_stream(&factory);
-        let mut results = Vec::new();
-        for (id, muted_first) in [(1, false), (2, true)] {
-            set_muted(muted_first, None);
+        for (id, volumes) in [(1, [100, 0, 50]), (2, [0, 50, 100])] {
+            set_volume(volumes[0], None);
             let (watch, _) = link_up(&factory, &mut stream.viewers, id).await;
-            for muted in [muted_first, !muted_first, muted_first] {
-                set_muted(muted, Some(&watch));
-                results.push((muted, loudness(&watch).await));
+            let mut results = HashMap::new();
+            for volume in volumes {
+                set_volume(volume, Some(&watch));
+                results.insert(volume, loudness(&watch).await);
             }
+            println!("{results:?}");
+            let half = results[&50] / results[&100]; // energy: a quarter
+            assert!(results[&0] == 0.0 && (0.2..0.3).contains(&half), "{results:?}");
         }
-        set_muted(false, None);
-        println!("(muted, loudness): {results:?}");
-        assert!(results.iter().all(|&(muted, loud)| if muted { loud == 0.0 } else { loud > 0.0 }), "{results:?}");
+        set_volume(100, None);
     }
 
     /// A -> B -> C, the sound: C hears the tone as loud as it was sent, also while B is muted, and
@@ -1373,9 +1395,9 @@ mod tests {
         forward.listen(&ben);
         let (cara, _) = link_up(&factory, &mut forward.viewers, 1).await;
         let passed = loudness(&cara).await;
-        set_muted(true, Some(&ben));
+        set_volume(0, Some(&ben));
         let muted = (loudness(&ben).await, loudness(&cara).await);
-        set_muted(false, None);
+        set_volume(100, None);
         drop(ben);
         (ben, _) = link_up(&factory, &mut stream.viewers, 2).await;
         forward.listen(&ben);
