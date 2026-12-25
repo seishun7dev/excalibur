@@ -5,7 +5,7 @@
 // The card never grows. The choices are kept in store.rs; the room task (room.rs) uses them.
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Stateful, canvas, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Stateful, Window, canvas, div, prelude::*, px,
     rgb, rgba,
 };
 
@@ -219,8 +219,14 @@ pub fn card(root: &Root, cx: &mut Context<Root>) -> Div {
 fn front(root: &Root, cx: &mut Context<Root>) -> Div {
     let controls = div().h(px(HEIGHT - STRIP)).px_2().flex().items_center().justify_between().children(root.watching.then(|| stream(root, cx)));
     let controls = match root.voice {
-        Some(muted) => controls.child(microphone(root, muted, cx)).child(leave(cx)),
-        None => controls.child(join(cx)),
+        Some(muted) => controls
+            .child(microphone(root, muted, cx))
+            .when(!root.watching && !root.streaming(), |d| {
+                // While we watch, the knob has this place; the X does the same.
+                d.child(small("voice-only", sketch::away(), "Voice only", cx.listener(|this, _, window, cx| this.voice_only(window, cx))))
+            })
+            .child(small("leave-voice", sketch::door(), "Leave voice", cx.listener(|this, _, _, _| this.set_voice(None)))),
+        None => controls.child(div().flex_1().flex().flex_col().child(join(cx)).child(join_only(root, cx))),
     };
     let mut device = |side: Side| {
         let (id, devices, none) = match side {
@@ -349,26 +355,37 @@ fn microphone(root: &Root, muted: bool, cx: &mut Context<Root>) -> Div {
     column(face, word, if muted || talks { color } else { theme::TEXT })
 }
 
-fn leave(cx: &mut Context<Root>) -> Div {
-    let face = round("leave-voice", 44.)
+/// A small round button beside the microphone.
+fn small(id: &'static str, sign: impl IntoElement, word: &'static str, click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Div {
+    let face = round(id, 44.)
         .bg(rgba(theme::HOVER))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(theme::BORDER_HI)).text_color(rgb(theme::TEXT)))
-        .child(sketch::circle("leave-voice", 22., 1.1, theme::SKETCH))
-        .child(sketch::door())
-        .on_click(cx.listener(|this, _, _, _| this.set_voice(None)));
-    column(face, "Leave voice", theme::TEXT_ON_AMBER)
+        .child(sketch::circle(id, 22., 1.1, theme::SKETCH))
+        .child(sign)
+        .on_click(click);
+    column(face, word, theme::TEXT_ON_AMBER)
+}
+
+/// "Voice only" below "Join voice". As high as the word below the knob, also while we share and it is not there.
+fn join_only(root: &Root, cx: &mut Context<Root>) -> Div {
+    let link = div()
+        .id("join-voice-only")
+        .cursor_pointer()
+        .text_size(px(theme::SIZE_SMALL))
+        .hover(|s| s.text_color(rgb(theme::TEXT)))
+        .child("Voice only")
+        .on_click(cx.listener(|this, _, window, cx| this.voice_only(window, cx)));
+    div().h(px(22.)).flex().justify_center().items_end().when(!root.streaming(), |d| d.child(link))
 }
 
 fn join(cx: &mut Context<Root>) -> Stateful<Div> {
     div()
         .id("join-voice")
         .relative()
-        .flex_1()
         .h(px(48.))
         .ml(px(10.))
         .mr(px(6.))
-        .mb(px(22.)) // in line with the knob, which has a word below
         .flex()
         .items_center()
         .justify_center()

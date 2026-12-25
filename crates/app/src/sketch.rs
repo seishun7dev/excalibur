@@ -218,6 +218,29 @@ pub fn lock() -> impl IntoElement {
 
 /// A microphone on its stand; `off`: crossed out.
 pub fn microphone(size: f32, off: bool) -> impl IntoElement {
+    sign(size, microphone_lines(off))
+}
+
+/// How much ink (0 to 255) each pixel of a sign gets, `size` wide and high, with lines `width` wide.
+/// For the icon outside of our window (tray.rs).
+pub fn pixels(lines: &[Vec<(f32, f32)>], size: usize, width: f32) -> Vec<u8> {
+    let room = size as f32 - width; // half a line on each side
+    let far = |x: f32, y: f32, line: &[(f32, f32)]| {
+        let [(ax, ay), (bx, by)] = [line[0], line[1]].map(|(x, y)| (x * room + width / 2., y * room + width / 2.));
+        let (dx, dy) = (bx - ax, by - ay);
+        let along = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0., 1.);
+        (x - ax - along * dx).hypot(y - ay - along * dy)
+    };
+    (0..size * size)
+        .map(|n| {
+            let (x, y) = ((n % size) as f32 + 0.5, (n / size) as f32 + 0.5);
+            let nearest = lines.iter().flat_map(|line| line.windows(2)).map(|line| far(x, y, line)).fold(f32::MAX, f32::min);
+            ((width / 2. + 0.5 - nearest).clamp(0., 1.) * 255.) as u8
+        })
+        .collect()
+}
+
+pub fn microphone_lines(off: bool) -> Vec<Vec<(f32, f32)>> {
     let mut head: Vec<_> = (0..=8).map(|n| on_circle(0.22, 0.17, 0.5 + n as f32 / 16.)).collect();
     head.extend((0..=8).map(|n| on_circle(0.45, 0.17, n as f32 / 16.)));
     head.push(head[0]);
@@ -226,7 +249,7 @@ pub fn microphone(size: f32, off: bool) -> impl IntoElement {
     if off {
         lines.push(CROSS.into());
     }
-    sign(size, lines)
+    lines
 }
 
 const CROSS: [(f32, f32); 2] = [(0.08, 0.06), (0.92, 0.94)];
@@ -267,6 +290,11 @@ pub fn door() -> impl IntoElement {
             vec![(0.72, 0.28), (0.94, 0.5), (0.72, 0.72)],
         ],
     )
+}
+
+/// A window with the "minimize" line: it goes away.
+pub fn away() -> impl IntoElement {
+    sign(15., vec![vec![(0.05, 0.12), (0.95, 0.12), (0.95, 0.88), (0.05, 0.88), (0.05, 0.12)], vec![(0.3, 0.65), (0.7, 0.65)]])
 }
 
 /// Back to where we came from.

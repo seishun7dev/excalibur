@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.47.0"
+version = "0.48.0"
 edition = "2024"
 
 # The file is named as people see it: Excalibur, Excalibur.exe.
@@ -31,6 +31,8 @@ unicode-segmentation = "1.14.0"
 global-hotkey = "0.11.0"
 # The sharer's bar: the system's own window (gpui already uses this version).
 raw-window-handle = "0.6.2"
+# The icon in the Mac's menu bar or beside the Windows clock (from the makers of global-hotkey).
+tray-icon = { version = "0.29.0", default-features = false }
 
 # Mac only: screen capture, HDR mapping, H.264 encoder, CPU and memory stats.
 [target.'cfg(target_os = "macos")'.dependencies]

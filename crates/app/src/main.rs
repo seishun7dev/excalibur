@@ -1,13 +1,13 @@
 // Run: cargo run --release -p app
 // Welcome: name, room and an optional password, then "Open the room". In the room, one person
 // streams at a time; the others watch. Leave room goes back to the welcome card.
-// Cmd-Shift-M: microphone off or on, in voice; also while another app is in front. Cmd-I shows or hides the stats panel. Cmd-K opens the Colors window (Mac). Cmd-Q and Cmd-W quit.
+// Cmd-Shift-M: microphone off or on, in voice; also while another app is in front. Cmd-I shows or hides the stats panel. Cmd-K opens the Colors window (Mac). Cmd-Q quits. Cmd-W and the X too, but in voice they only put the window away, if we do not share.
 //
 // Files: main.rs (Root, window), model.rs (choices), theme.rs (colors, fonts, type scale),
 // widgets.rs (buttons, picker), sketch.rs (pencil lines), textfield.rs (text field), screens.rs (welcome and room), share_picker.rs (what to share),
 // sound_card.rs (sound at the bottom left, and the rings on people), devices.rs (speakers and microphones),
 // store.rs (saved settings), chat.rs (messages and history file), room.rs (the room: server, people, links), lk.rs (engine links),
-// voice.rs (voice: its own engine and links),
+// voice.rs (voice: its own engine and links), tray.rs (the icon in the menu bar while we are in voice),
 // capture.rs + own_encoder.rs (streamer; hdr.rs on the Mac), video_view.rs (Mac view),
 // reactions.rs (emoji over the video), tap.rs + gpu_decode.rs + frame_view.rs (Windows view), metrics.rs (stats).
 
@@ -44,6 +44,7 @@ mod sound_card;
 mod store;
 mod textfield;
 mod theme;
+mod tray;
 mod update;
 #[cfg(target_os = "macos")]
 mod tone;
@@ -79,7 +80,7 @@ use video_view::VideoView;
 /// The main window's name. capture/mac.rs knows the window by it.
 pub const TITLE: &str = "Excalibur";
 
-actions!(streamer, [Quit, ToggleStats, ToggleMic, OpenColors, Escape]);
+actions!(streamer, [Quit, Close, ToggleStats, ToggleMic, OpenColors, Escape]);
 
 /// What the server knock at launch found (corner text on the welcome card).
 #[derive(Clone, Copy, PartialEq)]
@@ -200,6 +201,10 @@ struct Root {
     deaf: Option<bool>,
     /// While in voice: the microphone shortcut works in every app. None there: another app has the keys.
     shortcut: Option<GlobalHotKeyManager>,
+    /// While in voice: the icon outside of our window.
+    tray: Option<tray::Tray>,
+    /// "Voice only" was pressed: the window goes away as soon as we are in voice.
+    away_in_voice: bool,
     /// The sharer's bar (overlay.rs) follows our stream.
     bar_runs: bool,
     /// Who talks in voice (their ids, ours too).
@@ -303,6 +308,8 @@ impl Root {
             voice: None,
             deaf: None,
             shortcut: None,
+            tray: None,
+            away_in_voice: false,
             bar_runs: false,
             talking: Vec::new(),
             reactions: cx.new(|_| reactions::Reactions::default()),
@@ -337,6 +344,14 @@ impl Root {
                 this.update(cx, |root, _| root.toggle_mic()).ok();
             }
         }));
+        root._tasks.push(tray::listen(window, cx));
+        cx.observe_self(|root, _| root.update_tray()).detach();
+        // Windows leaves the icon of an app that is gone.
+        cx.on_app_quit(|root, _| {
+            root.tray = None;
+            async {}
+        })
+        .detach();
         root
     }
 
@@ -403,8 +418,8 @@ impl Root {
             Ok(app) => {
                 *step = update::Step::Ready;
                 cx.set_restart_path(app);
-                if !self.streaming() {
-                    cx.restart(); // a stream started meanwhile goes on; then the icon says Restart
+                if !self.streaming() && self.voice.is_none() {
+                    cx.restart(); // a stream or a talk goes on; then the icon says Restart
                 }
             }
             Err(reason) => {
@@ -501,6 +516,9 @@ impl Root {
                     self.chat_scroll.scroll_to_bottom();
                     window.focus(&self.chat_input.read(cx).focus_handle(cx), cx);
                     store::save(&self.saved);
+                    if self.away_in_voice {
+                        self.set_voice(Some(false));
+                    }
                 }
                 let noticed = self.server_away();
                 self.away = None;
@@ -522,6 +540,9 @@ impl Root {
                 let ended = if self.streaming() { "Your stream ended. " } else { "" };
                 if self.full_screen {
                     self.toggle_full_screen(window, cx); // the welcome card is not a video
+                }
+                if self.voice.is_some() {
+                    tray::show_window(window, cx); // it may be away: nobody would see that the talk ended
                 }
                 self.close_room(cx);
                 self.knock = Knock::Ready;
@@ -552,7 +573,16 @@ impl Root {
             }
             RoomEvent::Reaction(emoji) => return self.reactions.update(cx, |r, cx| r.add(emoji, cx)),
             RoomEvent::Link(state) => self.link = state,
-            RoomEvent::Voice(voice) => self.on_voice(voice, cx),
+            RoomEvent::Voice(voice) => {
+                if self.voice.is_some() && voice.is_none() {
+                    tray::show_window(window, cx);
+                }
+                self.on_voice(voice, cx);
+                // Without the shortcut the window stays: it says why.
+                if std::mem::take(&mut self.away_in_voice) && self.voice.is_some() && self.shortcut.is_some() {
+                    self.voice_only(window, cx);
+                }
+            }
             RoomEvent::Talking(ids) => self.talking = ids,
             RoomEvent::Devices(devices) => self.devices = devices,
             RoomEvent::StreamStopped(text) => {
@@ -655,6 +685,33 @@ impl Root {
         cx.notify();
     }
 
+    /// "Voice only", and the window's X while we are in voice: no stream, no window, only the voice. It
+    /// joins first if needed. Back: the Dock or the taskbar, or the icon (tray.rs).
+    pub fn voice_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.streaming() {
+            return;
+        }
+        if self.voice.is_none() {
+            self.away_in_voice = true;
+            return self.set_voice(Some(false));
+        }
+        if self.watching {
+            self.stop_watch(cx); // decoding goes on in a window that nobody sees
+            self.video_only = false;
+        }
+        // Hiding also works from the Mac's full screen, and gives the keyboard to the app before.
+        if cfg!(target_os = "macos") { cx.hide() } else { window.minimize_window() }
+    }
+
+    /// The window's X, and Cmd-W. True: the app may end.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.voice.is_some() && !self.streaming() {
+            self.voice_only(window, cx);
+            return false;
+        }
+        self.may_leave(cx)
+    }
+
     fn toggle_mic(&mut self) {
         if let Some(muted) = self.voice {
             self.set_voice(Some(!muted));
@@ -665,8 +722,9 @@ impl Root {
     fn on_voice(&mut self, voice: Option<bool>, cx: &mut Context<Self>) {
         let was_in = std::mem::replace(&mut self.voice, voice).is_some();
         if voice.is_none() {
-            (self.shortcut, self.deaf) = (None, None);
+            (self.shortcut, self.deaf, self.tray) = (None, None, None);
         } else if !was_in {
+            self.tray = tray::Tray::new().map_err(|e| eprintln!("tray: {e}")).ok();
             let keys = Modifiers::SHIFT | if cfg!(windows) { Modifiers::CONTROL } else { Modifiers::META };
             let register = || {
                 let manager = GlobalHotKeyManager::new()?;
@@ -747,7 +805,7 @@ impl Root {
         self.toasts.clear();
         self.messages.clear();
         (self.unread, self.settings_open, self.changes_open, self.video_only) = (false, false, false, false);
-        self.opening_since = None;
+        (self.opening_since, self.away_in_voice) = (None, false);
         metrics::set_webrtc(Vec::new());
     }
 
@@ -1101,6 +1159,11 @@ impl Render for Root {
                 }
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &Close, window, cx| {
+                if this.may_close(window, cx) {
+                    cx.quit();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleStats, _window, cx| {
                 this.toggle_stats(cx);
             }))
@@ -1155,7 +1218,7 @@ fn main() {
         let [q, w, i, m] = if cfg!(windows) { ["ctrl-q", "ctrl-w", "ctrl-i", "ctrl-shift-m"] } else { ["cmd-q", "cmd-w", "cmd-i", "cmd-shift-m"] };
         cx.bind_keys([
             KeyBinding::new(q, Quit, None),
-            KeyBinding::new(w, Quit, None),
+            KeyBinding::new(w, Close, None),
             KeyBinding::new(i, ToggleStats, None),
             KeyBinding::new(m, ToggleMic, None),
             KeyBinding::new("escape", Escape, None),
@@ -1176,13 +1239,13 @@ fn main() {
                 // Quit (also from the Colors window) and closing the window ask first while streaming.
                 let asked = root.downgrade();
                 let may_leave = move |cx: &mut App| asked.update(cx, |root, cx| root.may_leave(cx)).unwrap_or(true);
-                let on_quit = may_leave.clone();
                 cx.on_action(move |_: &Quit, cx| {
-                    if on_quit(cx) {
+                    if may_leave(cx) {
                         cx.quit();
                     }
                 });
-                window.on_window_should_close(cx, move |_, cx| may_leave(cx));
+                let closed = root.downgrade();
+                window.on_window_should_close(cx, move |window, cx| closed.update(cx, |root, cx| root.may_close(window, cx)).unwrap_or(true));
                 root
             },
         )

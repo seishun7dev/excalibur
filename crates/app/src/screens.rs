@@ -77,6 +77,10 @@ pub fn welcome(root: &Root, cx: &mut Context<Root>) -> Stateful<Div> {
                     .child(div().truncate().child(format!("{} in {}", root.saved.name, root.saved.room))),
             )
             .child(small_button("rejoin", "Rejoin").text_color(color(theme::TEXT)).on_click(cx.listener(|this, _, window, cx| this.rejoin(window, cx))))
+            .child(small_button("rejoin-voice", "Voice only").text_color(color(theme::TEXT)).on_click(cx.listener(|this, _, window, cx| {
+                this.rejoin(window, cx);
+                this.away_in_voice = this.opening(); // the window goes away when we are in voice
+            })))
             .child(
                 text_button("forget", "×")
                     .text_color(color(theme::TEXT_ON_AMBER))

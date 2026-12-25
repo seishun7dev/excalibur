@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use libwebrtc::prelude::PeerConnectionFactory;
@@ -186,8 +187,10 @@ struct RoomTask {
     room: String,
     password: String,
     events: async_channel::Sender<RoomEvent>,
-    /// The engine's threads. Every link comes from it; it is dropped after them.
-    factory: PeerConnectionFactory,
+    /// The stream's engine: every link of a stream comes from it, and it is dropped after them. Voice
+    /// has its own. Made by the first stream: its threads run also when nothing plays.
+    /// ponytail: it then stays until we leave the room.
+    factory: LazyLock<PeerConnectionFactory>,
     to_server: Option<mpsc::UnboundedSender<ClientMsg>>,
     from_server: Option<mpsc::UnboundedReceiver<ServerMsg>>,
     attempt: Option<Attempt>,
@@ -232,7 +235,7 @@ impl RoomTask {
             room,
             password,
             events,
-            factory: PeerConnectionFactory::default(),
+            factory: LazyLock::new(PeerConnectionFactory::default),
             to_server: None,
             from_server: None,
             attempt: None,

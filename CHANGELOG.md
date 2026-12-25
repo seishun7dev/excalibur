@@ -2,6 +2,11 @@
 
 The app shows this file (the list sign beside the gear). Newest first, short lines, for the people in the room.
 
+## 0.48.0
+- "Voice only": one click joins voice and puts the window away, for games. It is beside "Rejoin" on the first screen and on the sound card
+- An icon in the Mac menu bar, or beside the clock on Windows, while you are in voice: who is there, microphone, deafen, open the window, leave voice
+- Closing the window while you are in voice puts it away; you stay in voice. Cmd-Q, on Windows Ctrl-Q, closes the app
+
 ## 0.47.0
 - The sound card at the bottom left: stream volume, microphone, join and leave voice
 - A ring around each friend's microphone sets how loud they are, up to twice as loud. Drag up or down; a click makes them silent
